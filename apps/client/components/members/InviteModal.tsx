@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { X, Send } from "lucide-react";
+import { X, Send, Copy, Check } from "lucide-react";
 import { useSendInvite } from "@/hooks/useMembers";
 
 const InviteSchema = z.object({
@@ -22,6 +22,8 @@ interface Props {
 export default function InviteModal({ isOpen, onClose }: Props) {
   const [serverError, setServerError] = useState("");
   const [success, setSuccess] = useState("");
+  const [inviteLink, setInviteLink] = useState("");
+  const [copied, setCopied] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const { mutate: sendInvite } = useSendInvite();
 
@@ -40,15 +42,22 @@ export default function InviteModal({ isOpen, onClose }: Props) {
       setIsLoading(true);
       setServerError("");
       setSuccess("");
+      setInviteLink("");
+      setCopied(false);
 
       sendInvite(data, {
-        onSuccess: () => {
-          setSuccess(`Invite sent to ${data.email}!`);
+        onSuccess: (res: any) => {
+          setSuccess(res.message || `Invite sent to ${data.email}!`);
+          if (res.inviteUrl) {
+            setInviteLink(res.inviteUrl);
+          }
           reset();
         },
         onError: (error: any) => {
           setServerError(
-            error.response?.data?.error?.message || "Failed to send invite",
+            error.response?.data?.message ||
+            error.response?.data?.error?.message ||
+            "Failed to send invite",
           );
         },
       });
@@ -57,10 +66,20 @@ export default function InviteModal({ isOpen, onClose }: Props) {
     }
   };
 
+  const handleCopyLink = () => {
+    if (inviteLink) {
+      navigator.clipboard.writeText(inviteLink);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2500);
+    }
+  };
+
   const handleClose = () => {
     reset();
     setServerError("");
     setSuccess("");
+    setInviteLink("");
+    setCopied(false);
     onClose();
   };
 
@@ -106,11 +125,37 @@ export default function InviteModal({ isOpen, onClose }: Props) {
           )}
 
           {success && (
-            <div
-              className="bg-green-50 border border-green-200
-            text-green-700 text-sm rounded-lg p-3 flex items-center gap-2"
-            >
-              <span>✅</span> {success}
+            <div className="space-y-2">
+              <div
+                className="bg-green-50 border border-green-200
+              text-green-700 text-sm rounded-lg p-3 flex items-center gap-2"
+              >
+                <span>✅</span> {success}
+              </div>
+
+              {inviteLink && (
+                <div className="bg-indigo-50 border border-indigo-100 rounded-lg p-3 space-y-2">
+                  <p className="text-xs font-medium text-indigo-900">
+                    Direct Invite Link (Share manually if needed):
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={inviteLink}
+                      className="flex-1 bg-white border border-indigo-200 rounded px-2.5 py-1 text-xs text-gray-700 select-all"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleCopyLink}
+                      className="flex items-center gap-1.5 px-3 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-xs font-medium transition-colors"
+                    >
+                      {copied ? <Check size={12} /> : <Copy size={12} />}
+                      {copied ? "Copied!" : "Copy"}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

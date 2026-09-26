@@ -16,6 +16,9 @@ function ErrorHandlerMiddleware(err: customErr, _req: Request, res: Response, _n
             success: false,
             statusCode: 400,
             message: validationMessage || "Validation Error",
+            error: {
+                message: validationMessage || "Validation Error",
+            },
         });
     }
 
@@ -23,6 +26,9 @@ function ErrorHandlerMiddleware(err: customErr, _req: Request, res: Response, _n
         success: false,
         statusCode,
         message,
+        error: {
+            message,
+        },
     });
 }
 

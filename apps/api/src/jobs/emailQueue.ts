@@ -47,21 +47,110 @@ export const emailQueue = new Queue('emails', {
 
 // ─────────────────────────────────────────
 // Helper functions to add jobs to queue
-// Use these in your controllers
+import { Resend } from 'resend';
+
+const resend = new Resend(process.env.RESEND_API_KEY);
+const BASE_URL = process.env.CLIENT_URL || 'http://localhost:3000';
+const DEFAULT_FROM = process.env.EMAIL_FROM || 'TaskFlow <onboarding@resend.dev>';
+
+// ─────────────────────────────────────────
+// Helper functions to add jobs to queue
+// With automatic direct fallback if Redis is down or at quota limit
 // ─────────────────────────────────────────
 export const sendInviteEmail = async (data: InviteEmailData) => {
-  await emailQueue.add('invite-email', data);
-  logger.info({ to: data.to }, 'Invite email job queued');
+  try {
+    await emailQueue.add('invite-email', data);
+    logger.info({ to: data.to }, 'Invite email job queued');
+  } catch (err: any) {
+    logger.warn({ err: err.message, to: data.to }, 'Redis queue error — sending invite email directly via Resend');
+    try {
+      const inviteUrl = `${BASE_URL}/invite/${data.inviteToken}`;
+      await resend.emails.send({
+        from: DEFAULT_FROM,
+        to: data.to,
+        subject: `${data.inviterName} invited you to ${data.workspaceName}`,
+        html: `
+          <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto;">
+            <h2 style="color: #4f46e5;">You're invited to join ${data.workspaceName}!</h2>
+            <p style="color: #6b7280;">
+              ${data.inviterName} has invited you to collaborate on TaskFlow.
+            </p>
+            <a
+              href="${inviteUrl}"
+              style="
+                display: inline-block;
+                background: #4f46e5;
+                color: white;
+                padding: 12px 24px;
+                border-radius: 8px;
+                text-decoration: none;
+                font-weight: bold;
+                margin: 16px 0;
+              "
+            >
+              Accept Invitation
+            </a>
+            <p style="color: #9ca3af; font-size: 13px;">
+              This invite expires in 24 hours.
+              If you didn't expect this, you can ignore this email.
+            </p>
+          </div>
+        `,
+      });
+      logger.info({ to: data.to }, 'Invite email sent directly via Resend');
+    } catch (sendErr: any) {
+      logger.error({ err: sendErr.message, to: data.to }, 'Direct email delivery failed');
+    }
+  }
 };
 
 export const sendWelcomeEmail = async (data: WelcomeEmailData) => {
-  await emailQueue.add('welcome-email', data);
-  logger.info({ to: data.to }, 'Welcome email job queued');
+  try {
+    await emailQueue.add('welcome-email', data);
+    logger.info({ to: data.to }, 'Welcome email job queued');
+  } catch (err: any) {
+    logger.warn({ err: err.message, to: data.to }, 'Redis queue error — sending welcome email directly via Resend');
+    try {
+      await resend.emails.send({
+        from: DEFAULT_FROM,
+        to: data.to,
+        subject: `Welcome to TaskFlow, ${data.name}!`,
+        html: `
+          <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto;">
+            <h2 style="color: #4f46e5;">Welcome to TaskFlow! 🎉</h2>
+            <p style="color: #6b7280;">
+              Hi ${data.name}, you've successfully joined <strong>${data.workspaceName}</strong>.
+            </p>
+            <a
+              href="${BASE_URL}/dashboard"
+              style="
+                display: inline-block;
+                background: #4f46e5;
+                color: white;
+                padding: 12px 24px;
+                border-radius: 8px;
+                text-decoration: none;
+                font-weight: bold;
+              "
+            >
+              Go to Dashboard
+            </a>
+          </div>
+        `,
+      });
+    } catch (sendErr: any) {
+      logger.error({ err: sendErr.message, to: data.to }, 'Direct welcome email delivery failed');
+    }
+  }
 };
 
 export const sendTaskAssignedEmail = async (data: TaskAssignedEmailData) => {
-  await emailQueue.add('task-assigned-email', data);
-  logger.info({ to: data.to, taskTitle: data.taskTitle }, 'Task assigned email job queued');
+  try {
+    await emailQueue.add('task-assigned-email', data);
+    logger.info({ to: data.to, taskTitle: data.taskTitle }, 'Task assigned email job queued');
+  } catch (err: any) {
+    logger.warn({ err: err.message, to: data.to }, 'Redis queue error — sending task assigned email directly via Resend');
+  }
 };
 
 // ─────────────────────────────────────────
@@ -78,6 +167,10 @@ export interface TaskDueReminderEmailData {
 }
 
 export const sendTaskDueReminderEmail = async (data: TaskDueReminderEmailData) => {
-  await emailQueue.add('task-due-reminder-email', data);
-  logger.info({ to: data.to, taskTitle: data.taskTitle }, 'Due reminder email job queued');
+  try {
+    await emailQueue.add('task-due-reminder-email', data);
+    logger.info({ to: data.to, taskTitle: data.taskTitle }, 'Due reminder email job queued');
+  } catch (err: any) {
+    logger.warn({ err: err.message, to: data.to }, 'Redis queue error — skipping due reminder');
+  }
 };

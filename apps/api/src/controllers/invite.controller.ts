@@ -1,9 +1,10 @@
-﻿import { Request, Response } from 'express';
+import { Request, Response } from 'express';
 import crypto from 'crypto';
 import { prisma } from '../lib/prisma';
 import ApiError from '../lib/ApiError';
 import { asyncHandler } from '../lib/asyncHandler';
 import { sendInviteEmail } from '../jobs/emailQueue';
+import { logger } from '../lib/logger';
 import { z } from 'zod';
 
 const InviteSchema = z.object({
@@ -12,9 +13,9 @@ const InviteSchema = z.object({
   role: z.enum(['ADMIN', 'MEMBER']).optional(),
 });
 
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-// POST /invites â€” send an invite
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─────────────────────────────────────────
+// POST /invites — send an invite
+// ─────────────────────────────────────────
 export const sendInvite = asyncHandler(
   async (req: Request, res: Response) => {
     const userId = req.user!.userId;
@@ -27,7 +28,7 @@ export const sendInvite = asyncHandler(
 
     const { email, workspaceId, role } = result.data;
 
-    // Check current user's role â€” only OWNER/ADMIN can invite
+    // Check current user's role — only OWNER/ADMIN can invite
     const currentMember = await prisma.member.findUnique({
       where: {
         userId_workspaceId: { userId, workspaceId },
@@ -90,43 +91,63 @@ export const sendInvite = asyncHandler(
       },
     });
 
+    // Generate secure token and expiry (24 hours)
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+
+    let invite;
     if (existingInvite) {
-      throw new ApiError('An invite has already been sent to this email', 409);
+      // Re-issue / refresh existing invite so owner can re-invite without 409 error
+      invite = await prisma.invite.update({
+        where: { id: existingInvite.id },
+        data: {
+          token,
+          expiresAt,
+          role: role || existingInvite.role,
+        },
+      });
+    } else {
+      // Create new invite in DB
+      invite = await prisma.invite.create({
+        data: {
+          email,
+          token,
+          role: role || 'MEMBER',
+          status: 'PENDING',
+          expiresAt,
+          workspaceId,
+          invitedById: userId,
+        },
+      });
     }
 
-    // Generate secure token
-    const token = crypto.randomBytes(32).toString('hex');
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
+    const inviteUrl = `${process.env.CLIENT_URL || 'http://localhost:3000'}/invite/${token}`;
 
-    // Create invite in DB
-    const invite = await prisma.invite.create({
-      data: {
-        email,
-        token,
-        role: role || 'MEMBER',
-        status: 'PENDING',
-        expiresAt,
-        workspaceId,
-        invitedById: userId,
-      },
-    });
-
-    // Queue email â€” non-blocking, instant response
-    await sendInviteEmail({
-      to: email,
-      inviterName: currentMember.user.name,
-      workspaceName: currentMember.workspace.name,
-      inviteToken: token,
-    });
+    // Queue email — non-blocking, resilient
+    let emailSent = false;
+    try {
+      await sendInviteEmail({
+        to: email,
+        inviterName: currentMember.user.name,
+        workspaceName: currentMember.workspace.name,
+        inviteToken: token,
+      });
+      emailSent = true;
+    } catch (err: any) {
+      logger.error({ err: err.message, to: email }, 'Failed to queue or send invite email');
+    }
 
     res.status(201).json({
-      message: `Invite sent to ${email}`,
+      message: emailSent
+        ? `Invite sent to ${email}`
+        : `Invite created for ${email}. You can share the link directly: ${inviteUrl}`,
       invite: {
         id: invite.id,
         email: invite.email,
         role: invite.role,
         expiresAt: invite.expiresAt,
       },
+      inviteUrl,
     });
   }
 );

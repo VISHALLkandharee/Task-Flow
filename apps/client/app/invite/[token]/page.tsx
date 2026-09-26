@@ -33,7 +33,9 @@ export default function AcceptInvitePage() {
         setInvite(data);
       } catch (err: any) {
         setError(
-          err.response?.data?.error?.message || 'Invite not found or expired'
+          err.response?.data?.message ||
+          err.response?.data?.error?.message ||
+          'Invite not found or expired'
         );
       } finally {
         setIsLoading(false);
@@ -59,7 +61,9 @@ export default function AcceptInvitePage() {
       setTimeout(() => router.push('/dashboard'), 2000);
     } catch (err: any) {
       setError(
-        err.response?.data?.error?.message || 'Failed to accept invite'
+        err.response?.data?.message ||
+        err.response?.data?.error?.message ||
+        'Failed to accept invite'
       );
     } finally {
       setIsAccepting(false);

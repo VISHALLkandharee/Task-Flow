@@ -51,14 +51,14 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 
-// Apply rate limiting to all requests (except in tests / Webhook)
+// Health check endpoints (exempt from rate limiting and logging overhead)
+app.use('/health', healthRoutes);
+app.use('/api/v1/health', healthRoutes);
+
+// Apply rate limiting to all requests (except in tests / Webhook / Health checks)
 if (process.env.NODE_ENV !== 'test') {
   app.use(rateLimiter);
 }
-
-// Health check endpoints
-app.use('/health', healthRoutes);
-app.use('/api/v1/health', healthRoutes);
 
 app.get('/', (_req, res) => {
   res.json({ message: 'TaskFlow API is running!', docs: '/api/v1' });

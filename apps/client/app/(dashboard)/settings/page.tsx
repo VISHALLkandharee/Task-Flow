@@ -191,7 +191,9 @@ export default function SettingsPage() {
       setProfileSuccess("Profile updated successfully!");
     } catch (err: any) {
       setProfileError(
-        err.response?.data?.error?.message || "Failed to update profile",
+        err.response?.data?.message ||
+        err.response?.data?.error?.message ||
+        "Failed to update profile",
       );
     } finally {
       setProfileLoading(false);
@@ -219,7 +221,9 @@ export default function SettingsPage() {
       passwordForm.reset();
     } catch (err: any) {
       setPasswordError(
-        err.response?.data?.error?.message || "Failed to change password",
+        err.response?.data?.message ||
+        err.response?.data?.error?.message ||
+        "Failed to change password",
       );
     } finally {
       setPasswordLoading(false);
@@ -265,7 +269,9 @@ export default function SettingsPage() {
       setWorkspaceSuccess("Workspace updated successfully!");
     } catch (err: any) {
       setWorkspaceError(
-        err.response?.data?.error?.message || "Failed to update workspace",
+        err.response?.data?.message ||
+        err.response?.data?.error?.message ||
+        "Failed to update workspace",
       );
     } finally {
       setWorkspaceLoading(false);
@@ -308,7 +314,9 @@ export default function SettingsPage() {
       }
     } catch (err: any) {
       setDeleteError(
-        err.response?.data?.error?.message || "Failed to delete workspace",
+        err.response?.data?.message ||
+        err.response?.data?.error?.message ||
+        "Failed to delete workspace",
       );
       setDeleteLoading(false);
     }

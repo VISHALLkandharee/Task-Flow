@@ -16,19 +16,11 @@ export const rateLimiter = async (req: Request, res: Response, next: NextFunctio
   try {
     const ip = resolveIp(req);
     const key = `rl:${ip}`;
-    const now = Date.now();
-    const windowStart = now - WINDOW_SECONDS * 1000;
 
-    const pipeline = redis.multi();
-    pipeline.zremrangebyscore(key, 0, windowStart);
-    pipeline.zcard(key);
-    pipeline.zadd(key, now, `${now}-${Math.random()}`);
-    pipeline.expire(key, WINDOW_SECONDS);
-
-    const results = await pipeline.exec();
-    if (!results) return next();
-
-    const count = typeof results[1]?.[1] === 'number' ? results[1][1] : 0;
+    const count = await redis.incr(key);
+    if (count === 1) {
+      await redis.expire(key, WINDOW_SECONDS);
+    }
 
     res.setHeader('X-RateLimit-Limit', MAX_REQUESTS);
     res.setHeader('X-RateLimit-Remaining', Math.max(0, MAX_REQUESTS - count));
