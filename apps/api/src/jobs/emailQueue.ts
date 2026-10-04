@@ -57,50 +57,54 @@ const DEFAULT_FROM = process.env.EMAIL_FROM || 'TaskFlow <onboarding@resend.dev>
 // Helper functions to add jobs to queue
 // With automatic direct fallback if Redis is down or at quota limit
 // ─────────────────────────────────────────
-export const sendInviteEmail = async (data: InviteEmailData) => {
+export const sendInviteEmail = async (
+  data: InviteEmailData
+): Promise<{ success: boolean; error?: string }> => {
   try {
-    await emailQueue.add('invite-email', data);
-    logger.info({ to: data.to }, 'Invite email job queued');
-  } catch (err: any) {
-    logger.warn({ err: err.message, to: data.to }, 'Redis queue error — sending invite email directly via Resend');
-    try {
-      const inviteUrl = `${BASE_URL}/invite/${data.inviteToken}`;
-      await resend.emails.send({
-        from: DEFAULT_FROM,
-        to: data.to,
-        subject: `${data.inviterName} invited you to ${data.workspaceName}`,
-        html: `
-          <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto;">
-            <h2 style="color: #4f46e5;">You're invited to join ${data.workspaceName}!</h2>
-            <p style="color: #6b7280;">
-              ${data.inviterName} has invited you to collaborate on TaskFlow.
-            </p>
-            <a
-              href="${inviteUrl}"
-              style="
-                display: inline-block;
-                background: #4f46e5;
-                color: white;
-                padding: 12px 24px;
-                border-radius: 8px;
-                text-decoration: none;
-                font-weight: bold;
-                margin: 16px 0;
-              "
-            >
-              Accept Invitation
-            </a>
-            <p style="color: #9ca3af; font-size: 13px;">
-              This invite expires in 24 hours.
-              If you didn't expect this, you can ignore this email.
-            </p>
-          </div>
-        `,
-      });
-      logger.info({ to: data.to }, 'Invite email sent directly via Resend');
-    } catch (sendErr: any) {
-      logger.error({ err: sendErr.message, to: data.to }, 'Direct email delivery failed');
+    const inviteUrl = `${BASE_URL}/invite/${data.inviteToken}`;
+    const result = await resend.emails.send({
+      from: DEFAULT_FROM,
+      to: data.to,
+      subject: `${data.inviterName} invited you to ${data.workspaceName}`,
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto;">
+          <h2 style="color: #4f46e5;">You're invited to join ${data.workspaceName}!</h2>
+          <p style="color: #6b7280;">
+            ${data.inviterName} has invited you to collaborate on TaskFlow.
+          </p>
+          <a
+            href="${inviteUrl}"
+            style="
+              display: inline-block;
+              background: #4f46e5;
+              color: white;
+              padding: 12px 24px;
+              border-radius: 8px;
+              text-decoration: none;
+              font-weight: bold;
+              margin: 16px 0;
+            "
+          >
+            Accept Invitation
+          </a>
+          <p style="color: #9ca3af; font-size: 13px;">
+            This invite expires in 24 hours.
+            If you didn't expect this, you can ignore this email.
+          </p>
+        </div>
+      `,
+    });
+
+    if (result.error) {
+      logger.warn({ error: result.error, to: data.to }, 'Resend returned error for invite email');
+      return { success: false, error: result.error.message };
     }
+
+    logger.info({ to: data.to, id: result.data?.id }, 'Invite email sent successfully via Resend');
+    return { success: true };
+  } catch (err: any) {
+    logger.error({ err: err.message, to: data.to }, 'Direct invite email delivery failed');
+    return { success: false, error: err.message };
   }
 };
 

@@ -20,7 +20,25 @@ export interface Invite {
   role: 'ADMIN' | 'MEMBER';
   status: 'PENDING' | 'ACCEPTED' | 'EXPIRED';
   expiresAt: string;
+  createdAt?: string;
+  token?: string;
   invitedBy: { name: string };
+}
+
+export interface SendInviteResponse {
+  success: boolean;
+  emailSent: boolean;
+  emailError: string | null;
+  isSandboxLimitation?: boolean;
+  message: string;
+  invite: {
+    id: string;
+    email: string;
+    role: string;
+    expiresAt: string;
+    token?: string;
+  };
+  inviteUrl: string;
 }
 
 export const membersApi = {
@@ -38,7 +56,7 @@ export const membersApi = {
 
 export const invitesApi = {
   send: (data: { email: string; workspaceId: string; role?: string }) =>
-    api.post('/invites', data).then((r) => r.data),
+    api.post<SendInviteResponse>('/invites', data).then((r) => r.data),
 
   getAll: (workspaceId: string) =>
     api
@@ -50,4 +68,7 @@ export const invitesApi = {
 
   accept: (token: string) =>
     api.post(`/invites/${token}/accept`).then((r) => r.data),
+
+  revoke: (id: string) =>
+    api.delete(`/invites/${id}`).then((r) => r.data),
 };

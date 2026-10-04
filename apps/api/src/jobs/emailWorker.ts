@@ -20,7 +20,7 @@ export const emailWorker = new Worker(
       const { to, inviterName, workspaceName, inviteToken } = job.data;
       const inviteUrl = `${BASE_URL}/invite/${inviteToken}`;
 
-      await resend.emails.send({
+      const result = await resend.emails.send({
         from: process.env.EMAIL_FROM || 'TaskFlow <onboarding@resend.dev>',
         to,
         subject: `${inviterName} invited you to ${workspaceName}`,
@@ -53,6 +53,11 @@ export const emailWorker = new Worker(
         `,
       });
 
+      if (result.error) {
+        logger.error({ error: result.error, to, workspaceName }, 'Failed to deliver invite email');
+        throw new Error(`Resend invite failed: ${result.error.message}`);
+      }
+
       logger.info({ to, workspaceName }, 'Invite email sent successfully');
     }
 
@@ -60,7 +65,7 @@ export const emailWorker = new Worker(
     if (job.name === 'welcome-email') {
       const { to, name, workspaceName } = job.data;
 
-      await resend.emails.send({
+      const result = await resend.emails.send({
         from: process.env.EMAIL_FROM || 'TaskFlow <onboarding@resend.dev>',
         to,
         subject: `Welcome to TaskFlow, ${name}!`,
@@ -91,6 +96,11 @@ export const emailWorker = new Worker(
         `,
       });
 
+      if (result.error) {
+        logger.error({ error: result.error, to, name }, 'Failed to deliver welcome email');
+        throw new Error(`Resend welcome email failed: ${result.error.message}`);
+      }
+
       logger.info({ to, name }, 'Welcome email sent successfully');
     }
 
@@ -99,7 +109,7 @@ export const emailWorker = new Worker(
       const { to, assigneeName, assignerName, taskTitle, projectName, workspaceName, taskUrl } = job.data;
       const fullTaskUrl = `${BASE_URL}${taskUrl}`;
 
-      await resend.emails.send({
+      const result = await resend.emails.send({
         from: process.env.EMAIL_FROM || 'TaskFlow <onboarding@resend.dev>',
         to,
         subject: `${assignerName} assigned you a task in ${projectName}`,
@@ -147,6 +157,11 @@ export const emailWorker = new Worker(
         `,
       });
 
+      if (result.error) {
+        logger.error({ error: result.error, to, taskTitle }, 'Failed to deliver task assignment email');
+        throw new Error(`Resend task assignment email failed: ${result.error.message}`);
+      }
+
       logger.info({ to, taskTitle }, 'Task assigned email sent successfully');
     }
 
@@ -155,7 +170,7 @@ export const emailWorker = new Worker(
       const { to, assigneeName, taskTitle, projectName, workspaceName, taskUrl, dueDate } = job.data;
       const fullTaskUrl = `${BASE_URL}${taskUrl}`;
 
-      await resend.emails.send({
+      const result = await resend.emails.send({
         from: process.env.EMAIL_FROM || 'TaskFlow <onboarding@resend.dev>',
         to,
         subject: `⚠️ Reminder: Task "${taskTitle}" is due tomorrow!`,
@@ -205,6 +220,11 @@ export const emailWorker = new Worker(
           </div>
         `,
       });
+
+      if (result.error) {
+        logger.error({ error: result.error, to, taskTitle }, 'Failed to deliver task due reminder email');
+        throw new Error(`Resend task due reminder failed: ${result.error.message}`);
+      }
 
       logger.info({ to, taskTitle }, 'Task due reminder email sent successfully');
     }

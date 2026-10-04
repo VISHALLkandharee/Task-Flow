@@ -123,29 +123,38 @@ export const sendInvite = asyncHandler(
 
     const inviteUrl = `${process.env.CLIENT_URL || 'http://localhost:3000'}/invite/${token}`;
 
-    // Queue email — non-blocking, resilient
-    let emailSent = false;
-    try {
-      await sendInviteEmail({
-        to: email,
-        inviterName: currentMember.user.name,
-        workspaceName: currentMember.workspace.name,
-        inviteToken: token,
-      });
-      emailSent = true;
-    } catch (err: any) {
-      logger.error({ err: err.message, to: email }, 'Failed to queue or send invite email');
-    }
+    // Send email via Resend
+    const emailResult = await sendInviteEmail({
+      to: email,
+      inviterName: currentMember.user.name,
+      workspaceName: currentMember.workspace.name,
+      inviteToken: token,
+    });
+
+    const isSandboxLimitation =
+      !emailResult.success &&
+      (emailResult.error?.includes('testing emails to your own email address') ||
+        emailResult.error?.includes('verify a domain') ||
+        emailResult.error?.includes('domain at resend.com'));
+
+    const message = emailResult.success
+      ? `Invitation email successfully sent to ${email}`
+      : isSandboxLimitation
+        ? `Invite created for ${email}. (Resend test mode limits emails to the verified owner. Direct join link generated below.)`
+        : `Invite created for ${email}. You can share the link directly: ${inviteUrl}`;
 
     res.status(201).json({
-      message: emailSent
-        ? `Invite sent to ${email}`
-        : `Invite created for ${email}. You can share the link directly: ${inviteUrl}`,
+      success: true,
+      emailSent: emailResult.success,
+      emailError: emailResult.error || null,
+      isSandboxLimitation: !!isSandboxLimitation,
+      message,
       invite: {
         id: invite.id,
         email: invite.email,
         role: invite.role,
         expiresAt: invite.expiresAt,
+        token: invite.token,
       },
       inviteUrl,
     });
@@ -291,5 +300,36 @@ export const getWorkspaceInvites = asyncHandler(
     });
 
     res.json({ invites });
+  }
+);
+
+// ─────────────────────────────────────────
+// DELETE /invites/:id — revoke/cancel invite
+// ─────────────────────────────────────────
+export const revokeInvite = asyncHandler(
+  async (req: Request, res: Response) => {
+    const userId = req.user!.userId;
+    const inviteId = req.params.id as string;
+
+    const invite = await prisma.invite.findUnique({
+      where: { id: inviteId },
+    });
+    if (!invite) throw new ApiError('Invite not found', 404);
+
+    const requester = await prisma.member.findUnique({
+      where: {
+        userId_workspaceId: { userId, workspaceId: invite.workspaceId },
+      },
+    });
+
+    if (!requester || !['OWNER', 'ADMIN'].includes(requester.role)) {
+      throw new ApiError('Only workspace owners or admins can revoke invites', 403);
+    }
+
+    await prisma.invite.delete({
+      where: { id: inviteId },
+    });
+
+    res.json({ message: 'Invite revoked successfully' });
   }
 );
