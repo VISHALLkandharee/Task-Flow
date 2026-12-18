@@ -60,6 +60,27 @@ export const setTokenCookies = (
   });
 };
 
+/**
+ * Issue a fresh access + refresh token pair for a user and set both cookies.
+ * The tokens carry the user's current tokenVersion; bumping it in the database
+ * makes every refresh token issued before that point stop working.
+ */
+export const issueSession = (
+  res: Response,
+  user: { id: string; email: string; tokenVersion: number }
+) => {
+  const payload: JwtPayload = {
+    userId: user.id,
+    email: user.email,
+    tokenVersion: user.tokenVersion,
+  };
+  setTokenCookies(res, generateAccessToken(payload), generateRefreshToken(payload));
+};
+
+/** Whether a refresh token was issued before the user's sessions were revoked. */
+export const isRevoked = (payload: JwtPayload, currentTokenVersion: number) =>
+  (payload.tokenVersion ?? 0) !== (currentTokenVersion ?? 0);
+
 export const clearTokenCookies = (res: Response) => {
   res.clearCookie('access_token', authCookieOptions());
   res.clearCookie('refresh_token', authCookieOptions());

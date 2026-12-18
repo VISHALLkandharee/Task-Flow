@@ -2,7 +2,8 @@ import request from 'supertest';
 import app from '../../app';
 import { prisma } from '../../lib/prisma';
 import bcrypt from 'bcryptjs';
-import { generateRefreshToken } from '../../lib/jwt';
+import jwt from 'jsonwebtoken';
+import { generateAccessToken, generateRefreshToken } from '../../lib/jwt';
 
 process.env.JWT_SECRET = 'test-jwt-secret-key-12345';
 process.env.JWT_REFRESH_SECRET = 'test-jwt-refresh-secret-12345';
@@ -24,6 +25,7 @@ jest.mock('../../lib/prisma', () => ({
       findUnique: jest.fn(),
       findFirst: jest.fn(),
       create: jest.fn(),
+      update: jest.fn(),
     },
     workspace: {
       findUnique: jest.fn(),
@@ -38,6 +40,21 @@ jest.mock('../../jobs/emailQueue', () => ({
   sendInviteEmail: jest.fn().mockResolvedValue(undefined),
   sendTaskAssignedEmail: jest.fn().mockResolvedValue(undefined),
 }));
+
+// Decoded payload of a cookie set on the response
+const cookiePayload = (res: request.Response, name: string) => {
+  const cookies = ([] as string[]).concat(res.headers['set-cookie'] ?? []);
+  const cookie = cookies.find((c) => c.startsWith(`${name}=`) && !c.startsWith(`${name}=;`));
+  if (!cookie) return null;
+  return jwt.decode(cookie.split(';')[0].slice(name.length + 1)) as Record<string, unknown>;
+};
+
+const expectCookiesCleared = (res: request.Response) => {
+  const cookies = ([] as string[]).concat(res.headers['set-cookie'] ?? []);
+  for (const name of ['access_token', 'refresh_token']) {
+    expect(cookies.find((c) => c.startsWith(`${name}=;`))).toBeDefined();
+  }
+};
 
 describe('Auth Controller Endpoints', () => {
   beforeEach(() => {
@@ -131,6 +148,23 @@ describe('Auth Controller Endpoints', () => {
       expect(res.body.message).toMatch(/incorrect email or password/i);
     });
 
+    it('returns the same 401 for a Google-only account that has no password', async () => {
+      (prisma.user.findFirst as jest.Mock).mockResolvedValue({
+        id: 'g_only',
+        email: 'g@example.com',
+        password: null,
+        tokenVersion: 0,
+        members: [],
+      });
+
+      const res = await request(app)
+        .post('/api/v1/auth/login')
+        .send({ email: 'g@example.com', password: 'Whatever123' });
+
+      expect(res.status).toBe(401);
+      expect(res.body.message).toBe('Incorrect email or password');
+    });
+
     it('returns user details and sets auth cookies on valid credentials', async () => {
       const hashedPassword = await bcrypt.hash('CorrectPassword123', 10);
       (prisma.user.findFirst as jest.Mock).mockResolvedValue({
@@ -193,6 +227,90 @@ describe('Auth Controller Endpoints', () => {
 
       expect(res.status).toBe(200);
       expect(res.body.message).toMatch(/tokens refreshed/i);
+    });
+
+    it('rejects a refresh token issued before the sessions were revoked', async () => {
+      const refreshToken = generateRefreshToken({ userId: 'u_1', email: 'u1@example.com', tokenVersion: 0 });
+      (prisma.user.findUnique as jest.Mock).mockResolvedValue({
+        id: 'u_1',
+        email: 'u1@example.com',
+        tokenVersion: 1,
+      });
+
+      const res = await request(app)
+        .post('/api/v1/auth/refresh')
+        .set('Cookie', [`refresh_token=${refreshToken}`]);
+
+      expect(res.status).toBe(401);
+      expectCookiesCleared(res);
+    });
+
+    it('accepts a token from before session revocation existed (no version) while the user is at 0', async () => {
+      const refreshToken = generateRefreshToken({ userId: 'u_1', email: 'u1@example.com' });
+      (prisma.user.findUnique as jest.Mock).mockResolvedValue({
+        id: 'u_1',
+        email: 'u1@example.com',
+        tokenVersion: 0,
+      });
+
+      const res = await request(app)
+        .post('/api/v1/auth/refresh')
+        .set('Cookie', [`refresh_token=${refreshToken}`]);
+
+      expect(res.status).toBe(200);
+      // New tokens carry the current version
+      expect(cookiePayload(res, 'refresh_token')?.tokenVersion).toBe(0);
+    });
+  });
+
+  describe('POST /api/v1/auth/logout-all', () => {
+    it('requires authentication', async () => {
+      const res = await request(app).post('/api/v1/auth/logout-all');
+      expect(res.status).toBe(401);
+      expect(prisma.user.update).not.toHaveBeenCalled();
+    });
+
+    it('revokes every session and clears this one', async () => {
+      (prisma.user.update as jest.Mock).mockResolvedValue({ id: 'u_1', tokenVersion: 1 });
+      const accessToken = generateAccessToken({ userId: 'u_1', email: 'u1@example.com', tokenVersion: 0 });
+
+      const res = await request(app)
+        .post('/api/v1/auth/logout-all')
+        .set('Cookie', [`access_token=${accessToken}`]);
+
+      expect(res.status).toBe(200);
+      expect(prisma.user.update).toHaveBeenCalledWith({
+        where: { id: 'u_1' },
+        data: { tokenVersion: { increment: 1 } },
+      });
+      expectCookiesCleared(res);
+    });
+  });
+
+  describe('GET /api/v1/auth/me', () => {
+    const meUser = (password: string | null) => ({
+      id: 'u_1',
+      name: 'U',
+      email: 'u1@example.com',
+      avatarUrl: null,
+      createdAt: new Date().toISOString(),
+      password,
+      members: [],
+    });
+
+    it('reports whether a password is set, without ever sending the hash', async () => {
+      const accessToken = generateAccessToken({ userId: 'u_1', email: 'u1@example.com' });
+
+      (prisma.user.findUnique as jest.Mock).mockResolvedValue(meUser('$2b$12$somehash'));
+      let res = await request(app).get('/api/v1/auth/me').set('Cookie', [`access_token=${accessToken}`]);
+      expect(res.status).toBe(200);
+      expect(res.body.user.hasPassword).toBe(true);
+      expect(res.body.user).not.toHaveProperty('password');
+
+      (prisma.user.findUnique as jest.Mock).mockResolvedValue(meUser(null));
+      res = await request(app).get('/api/v1/auth/me').set('Cookie', [`access_token=${accessToken}`]);
+      expect(res.body.user.hasPassword).toBe(false);
+      expect(res.body.user).not.toHaveProperty('password');
     });
   });
 
@@ -262,6 +380,34 @@ describe('Auth Controller Endpoints', () => {
       expect(res.status).toBe(200);
       expect(res.body.user.email).toBe('person@example.com');
       expect(res.headers['set-cookie']).toBeDefined();
+    });
+
+    it('creates a new Google user without a password', async () => {
+      mockVerifyIdToken.mockResolvedValue(googlePayload());
+      const created = {
+        id: 'user_new',
+        email: 'person@example.com',
+        name: 'Person',
+        avatarUrl: null,
+        password: null,
+        tokenVersion: 0,
+      };
+      (prisma.user.findUnique as jest.Mock)
+        .mockResolvedValueOnce(null) // not registered yet
+        .mockResolvedValueOnce({ ...created, members: [] }); // re-read after create
+      (prisma.workspace.findUnique as jest.Mock).mockResolvedValue(null); // slug is free
+      (prisma.user.create as jest.Mock).mockResolvedValue(created);
+      (prisma.workspace.create as jest.Mock).mockResolvedValue({ id: 'ws_new' });
+      (prisma.$transaction as jest.Mock).mockImplementation((cb: any) => cb(prisma));
+
+      const res = await request(app)
+        .post('/api/v1/auth/google')
+        .send({ credential: 'google-id-token' });
+
+      expect(res.status).toBe(200);
+      expect(prisma.user.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ email: 'person@example.com', password: null }),
+      });
     });
   });
 });

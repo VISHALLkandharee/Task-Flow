@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { registerUser, loginUser, logout, refreshToken, getMe, googleAuth } from "../controllers/auth.controller";
+import { registerUser, loginUser, logout, logoutAll, refreshToken, getMe, googleAuth } from "../controllers/auth.controller";
 import validateSchema from "../middlewares/Validate_Schemas";
 import { RegisterSchema, LoginSchema } from "../lib/AuthValidators";
 import protectUser from "../middlewares/Protect_User";
@@ -12,6 +12,7 @@ router.post("/register", authRateLimiter, validateSchema(RegisterSchema), regist
 router.post("/login", authRateLimiter, validateSchema(LoginSchema), loginUser)
 router.post("/google", authRateLimiter, googleAuth)
 router.post("/logout", logout)
+router.post("/logout-all", protectUser, logoutAll)
 router.post("/refresh", refreshToken)
 router.get("/me", protectUser, getMe)
 
