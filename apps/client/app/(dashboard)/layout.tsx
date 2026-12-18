@@ -42,6 +42,7 @@ export default function DashboardLayout({
         name: data.name,
         email: data.email,
         avatarUrl: data.avatarUrl,
+        hasPassword: data.hasPassword,
       });
 
       // Save ALL workspaces

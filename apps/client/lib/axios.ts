@@ -52,7 +52,10 @@ api.interceptors.response.use(
   (response) => response,
   async (error: AxiosError) => {
     const original = error.config as RetriableConfig | undefined;
-    const isAuthRequest = AUTH_ENDPOINTS.some((path) => original?.url?.includes(path));
+    // Exact path match: /auth/logout-all needs a normal refresh-and-retry, so
+    // it must not be mistaken for /auth/logout
+    const requestPath = original?.url?.split('?')[0] ?? '';
+    const isAuthRequest = AUTH_ENDPOINTS.some((path) => requestPath.endsWith(path));
 
     if (error.response?.status === 401 && original && !original._retry && !isAuthRequest) {
       original._retry = true;
