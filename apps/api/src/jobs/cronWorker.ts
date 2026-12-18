@@ -50,6 +50,10 @@ export const cronWorker = new Worker(
           assigneeId: {
             not: null,
           },
+          // Skip tasks whose project was soft-deleted
+          project: {
+            deletedAt: null,
+          },
         },
         include: {
           assignee: {
