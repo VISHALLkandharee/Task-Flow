@@ -3,6 +3,7 @@
 import { useDroppable } from "@dnd-kit/core";
 import { Plus } from "lucide-react";
 import { Task, TaskStatus } from "@/lib/api/tasks";
+import { TaskPermissions } from "@/lib/permissions";
 import TaskCard from "./TaskCard";
 import { cn } from "@/lib/utils";
 
@@ -11,7 +12,8 @@ interface Props {
   tasks: Task[];
   onAddTask: (status: TaskStatus) => void;
   onDeleteTask: (id: string) => void;
-  onTaskClick: (task: Task) => void; // ← add this
+  onTaskClick: (task: Task) => void;
+  getPermissions?: (task: Task) => TaskPermissions;
 }
 
 const COLUMN_CONFIG = {
@@ -51,6 +53,7 @@ export default function KanbanColumn({
   onAddTask,
   onDeleteTask,
   onTaskClick,
+  getPermissions,
 }: Props) {
   const config = COLUMN_CONFIG[status];
 
@@ -99,14 +102,19 @@ export default function KanbanColumn({
         )}
       >
         {/* Tasks */}
-        {tasks.map((task) => (
-          <TaskCard
-            key={task.id}
-            task={task}
-            onDelete={onDeleteTask}
-            onClick={onTaskClick}
-          />
-        ))}
+        {tasks.map((task) => {
+          const permissions = getPermissions?.(task);
+          return (
+            <TaskCard
+              key={task.id}
+              task={task}
+              onDelete={onDeleteTask}
+              onClick={onTaskClick}
+              canDelete={permissions?.canDelete ?? true}
+              canDrag={permissions?.canChangeStatus ?? true}
+            />
+          );
+        })}
 
         {/* Empty column hint */}
         {tasks.length === 0 && !isOver && (

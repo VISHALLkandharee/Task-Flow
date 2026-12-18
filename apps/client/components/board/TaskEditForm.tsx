@@ -96,8 +96,9 @@ export default function TaskEditForm({
             description: data.description,
             status: data.status,
             priority: data.priority,
-            dueDate: data.dueDate || undefined,
-            assigneeId: data.assigneeId || undefined,
+            // Empty fields are sent as null so the server clears them
+            dueDate: data.dueDate || null,
+            assigneeId: data.assigneeId || null,
           },
         },
         {
@@ -107,7 +108,9 @@ export default function TaskEditForm({
           },
           onError: (err: any) => {
             setServerError(
-              err.response?.data?.error?.message || "Failed to update task",
+              err.response?.data?.message ||
+                err.response?.data?.error?.message ||
+                "Failed to update task",
             );
           },
         },

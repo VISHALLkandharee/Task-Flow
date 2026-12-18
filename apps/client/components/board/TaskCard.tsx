@@ -17,6 +17,10 @@ interface Props {
   task: Task;
   onDelete: (id: string) => void;
   onClick: (task: Task) => void;
+  /** Show the delete button (creator / workspace admin only). */
+  canDelete?: boolean;
+  /** Allow dragging between columns (creator / assignee / workspace admin). */
+  canDrag?: boolean;
 }
 
 const PRIORITY_STYLES = {
@@ -26,14 +30,21 @@ const PRIORITY_STYLES = {
   URGENT: "bg-red-100 text-red-700",
 };
 
-export default function TaskCard({ task, onDelete, onClick }: Props) {
+export default function TaskCard({
+  task,
+  onDelete,
+  onClick,
+  canDelete = true,
+  canDrag = true,
+}: Props) {
   const isOptimistic = task.id.startsWith("temp-");
+  const isDragDisabled = isOptimistic || !canDrag;
 
   const { attributes, listeners, setNodeRef, transform, isDragging } =
     useDraggable({
       id: task.id,
       data: { task },
-      disabled: isOptimistic,
+      disabled: isDragDisabled,
     });
 
   const style = transform
@@ -59,12 +70,15 @@ export default function TaskCard({ task, onDelete, onClick }: Props) {
     >
       {/* ── Drag handle — left strip ── */}
       <div
-        {...(isOptimistic ? {} : { ...listeners, ...attributes })}
+        {...(isDragDisabled ? {} : { ...listeners, ...attributes })}
+        title={!isOptimistic && !canDrag ? "Only the creator, assignee or an admin can move this task" : undefined}
         className={cn(
           "flex items-center px-1.5 rounded-l-lg transition-colors",
           isOptimistic
             ? "text-indigo-500 bg-indigo-50/20"
-            : "cursor-grab active:cursor-grabbing text-gray-300 hover:text-gray-400 hover:bg-gray-50"
+            : canDrag
+              ? "cursor-grab active:cursor-grabbing text-gray-300 hover:text-gray-400 hover:bg-gray-50"
+              : "cursor-not-allowed text-gray-200"
         )}
       >
         {isOptimistic ? (
@@ -89,7 +103,7 @@ export default function TaskCard({ task, onDelete, onClick }: Props) {
           >
             {task.priority}
           </span>
-          {!isOptimistic && (
+          {!isOptimistic && canDelete && (
             <button
               onClick={(e) => {
                 e.stopPropagation();

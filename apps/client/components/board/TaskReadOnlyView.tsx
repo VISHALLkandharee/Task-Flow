@@ -24,6 +24,8 @@ interface TaskReadOnlyViewProps {
   isOverdue?: boolean;
   readOnlyStatus: TaskStatus;
   onStatusChange: (status: TaskStatus) => void;
+  /** Assignees may change the status; other members only view. */
+  canChangeStatus?: boolean;
 }
 
 export default function TaskReadOnlyView({
@@ -31,6 +33,7 @@ export default function TaskReadOnlyView({
   isOverdue,
   readOnlyStatus,
   onStatusChange,
+  canChangeStatus = true,
 }: TaskReadOnlyViewProps) {
   const currentPriority = PRIORITY_OPTIONS.find((p) => p.value === task.priority);
 
@@ -71,20 +74,23 @@ export default function TaskReadOnlyView({
           uppercase tracking-wide mb-1.5"
         >
           Status
-          <span
-            className="ml-1 normal-case tracking-normal
-            text-indigo-600 font-normal"
-          >
-            (you can update this)
-          </span>
+          {canChangeStatus && (
+            <span
+              className="ml-1 normal-case tracking-normal
+              text-indigo-600 font-normal"
+            >
+              (you can update this)
+            </span>
+          )}
         </label>
         <select
           value={readOnlyStatus}
+          disabled={!canChangeStatus}
           onChange={(e) => onStatusChange(e.target.value as TaskStatus)}
           className="w-full px-3 py-2 border border-indigo-200
           rounded-lg text-sm text-gray-900 focus:outline-none
           focus:ring-2 focus:ring-indigo-500 bg-indigo-50
-          cursor-pointer"
+          cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
         >
           {STATUS_OPTIONS.map((s) => (
             <option key={s.value} value={s.value}>
@@ -242,7 +248,9 @@ export default function TaskReadOnlyView({
         border-t border-gray-100"
       >
         <p className="text-xs text-center text-gray-400">
-          Only the task creator can edit other details
+          {canChangeStatus
+            ? "Only the task creator or a workspace admin can edit other details"
+            : "Only the task creator, its assignee or a workspace admin can change this task"}
         </p>
       </div>
     </div>

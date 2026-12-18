@@ -10,9 +10,10 @@ export interface Task {
   status: TaskStatus;
   priority: Priority;
   position: number;
-  dueDate?: string;
+  dueDate?: string | null;
   projectId: string;
-  assigneeId?: string;
+  creatorId?: string;
+  assigneeId?: string | null;
   assignee?: {
     id: string;
     name: string;
@@ -39,13 +40,14 @@ export interface CreateTaskInput {
 }
 
 
+// undefined = leave unchanged; null = clear the field
 export interface UpdateTaskInput {
   title?: string;
-  description?: string;
+  description?: string | null;
   status?: TaskStatus;
   priority?: Priority;
-  dueDate?: string;
-  assigneeId?: string;
+  dueDate?: string | null;
+  assigneeId?: string | null;
 }
 
 export const tasksApi = {
@@ -59,7 +61,7 @@ export const tasksApi = {
       .post<{ task: Task }>('/tasks', data)
       .then((r) => r.data.task),
 
-  update: (id: string, data: Partial<CreateTaskInput>) =>
+  update: (id: string, data: UpdateTaskInput) =>
     api
       .patch<{ task: Task }>(`/tasks/${id}`, data)
       .then((r) => r.data.task),

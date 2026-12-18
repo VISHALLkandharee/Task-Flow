@@ -9,6 +9,7 @@ import { z } from 'zod';
 import api from '@/lib/axios';
 import { useAuthStore } from '@/store/authStore';
 import GoogleSignInButton from '@/components/auth/GoogleSignInButton';
+import { postAuthRedirect } from '@/lib/invite';
 
 // ─────────────────────────────────────────
 // Validation Schema
@@ -57,8 +58,8 @@ export default function RegisterPage() {
         role: 'OWNER'
       }]);
 
-      // Redirect to dashboard
-      router.push('/dashboard');
+      // Back to the invite if they came from one, otherwise the dashboard
+      router.push(postAuthRedirect('/dashboard'));
     } catch (error: any) {
       setServerError(
         error.response?.data?.message || 'Something went wrong'
