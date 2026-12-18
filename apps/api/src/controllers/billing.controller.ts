@@ -4,12 +4,25 @@ import { stripe } from '../lib/stripe';
 import ApiError from '../lib/ApiError';
 import { asyncHandler } from '../lib/asyncHandler';
 import { logger } from '../lib/logger';
+import { FREE_MEMBER_LIMIT, FREE_PROJECT_LIMIT } from '../lib/plans';
 
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Helper â€” get userId from request (typed via express.d.ts augmentation)
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function getUserId(req: Request): string {
   return req.user!.userId;
+}
+
+/**
+ * Subscription ID of an invoice. Since Stripe API version 2025-03-31 the field
+ * lives at invoice.parent.subscription_details.subscription; older webhook
+ * endpoint versions still send the top-level invoice.subscription.
+ */
+export function getInvoiceSubscriptionId(invoice: any): string | null {
+  const ref =
+    invoice?.parent?.subscription_details?.subscription ?? invoice?.subscription ?? null;
+  if (!ref) return null;
+  return typeof ref === 'string' ? ref : ref.id ?? null;
 }
 
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -162,8 +175,8 @@ export const getBillingStatus = asyncHandler(
       usage: {
         projects: workspace._count.projects,
         members: workspace._count.members,
-        projectLimit: workspace.plan === 'PRO' ? 'Unlimited' : '3',
-        memberLimit: workspace.plan === 'PRO' ? 'Unlimited' : '5',
+        projectLimit: workspace.plan === 'PRO' ? 'Unlimited' : String(FREE_PROJECT_LIMIT),
+        memberLimit: workspace.plan === 'PRO' ? 'Unlimited' : String(FREE_MEMBER_LIMIT),
       },
     });
   }
@@ -256,7 +269,7 @@ export const handleWebhook = async (
 
       case 'invoice.payment_succeeded': {
         const invoice = event.data.object as any;
-        const subscriptionId = typeof invoice.subscription === 'string' ? invoice.subscription : invoice.subscription?.id;
+        const subscriptionId = getInvoiceSubscriptionId(invoice);
         if (!subscriptionId) break;
 
         const workspace = await prisma.workspace.findFirst({
@@ -275,7 +288,7 @@ export const handleWebhook = async (
 
       case 'invoice.payment_failed': {
         const invoice = event.data.object as any;
-        const subscriptionId = typeof invoice.subscription === 'string' ? invoice.subscription : invoice.subscription?.id;
+        const subscriptionId = getInvoiceSubscriptionId(invoice);
         if (!subscriptionId) break;
 
         const workspace = await prisma.workspace.findFirst({

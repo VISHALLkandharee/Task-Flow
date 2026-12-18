@@ -6,6 +6,17 @@ import { generateRefreshToken } from '../../lib/jwt';
 
 process.env.JWT_SECRET = 'test-jwt-secret-key-12345';
 process.env.JWT_REFRESH_SECRET = 'test-jwt-refresh-secret-12345';
+process.env.GOOGLE_CLIENT_ID = 'test-google-client-id.apps.googleusercontent.com';
+
+// The controller creates its OAuth2Client at import time; expose its verifyIdToken mock.
+jest.mock('google-auth-library', () => {
+  const verifyIdToken = jest.fn();
+  return {
+    OAuth2Client: jest.fn().mockImplementation(() => ({ verifyIdToken })),
+    __verifyIdToken: verifyIdToken,
+  };
+});
+const mockVerifyIdToken: jest.Mock = jest.requireMock('google-auth-library').__verifyIdToken;
 
 jest.mock('../../lib/prisma', () => ({
   prisma: {
@@ -85,7 +96,7 @@ describe('Auth Controller Endpoints', () => {
   });
 
   describe('POST /api/v1/auth/login', () => {
-    it('returns 404 on non-existent email', async () => {
+    it('returns 401 (same as a wrong password) on non-existent email', async () => {
       (prisma.user.findFirst as jest.Mock).mockResolvedValue(null);
 
       const res = await request(app)
@@ -95,7 +106,7 @@ describe('Auth Controller Endpoints', () => {
           password: 'Password123',
         });
 
-      expect(res.status).toBe(404);
+      expect(res.status).toBe(401);
       expect(res.body.message).toMatch(/incorrect email or password/i);
     });
 
@@ -159,6 +170,16 @@ describe('Auth Controller Endpoints', () => {
       expect(res.status).toBe(401);
     });
 
+    it('returns 401 (not 500) and clears cookies when the refresh token is invalid', async () => {
+      const res = await request(app)
+        .post('/api/v1/auth/refresh')
+        .set('Cookie', ['refresh_token=not-a-real-jwt']);
+
+      expect(res.status).toBe(401);
+      const cookies = ([] as string[]).concat(res.headers['set-cookie'] ?? []);
+      expect(cookies.some((c) => c.startsWith('refresh_token=;'))).toBe(true);
+    });
+
     it('issues new access token if valid refresh token cookie is present', async () => {
       const refreshToken = generateRefreshToken({ userId: 'u_1', email: 'u1@example.com' });
       (prisma.user.findUnique as jest.Mock).mockResolvedValue({
@@ -180,6 +201,67 @@ describe('Auth Controller Endpoints', () => {
       const res = await request(app).post('/api/v1/auth/logout');
       expect(res.status).toBe(200);
       expect(res.body.message).toMatch(/logged out/i);
+
+      const cookies = ([] as string[]).concat(res.headers['set-cookie'] ?? []);
+      for (const name of ['access_token', 'refresh_token']) {
+        const cookie = cookies.find((c) => c.startsWith(`${name}=;`));
+        expect(cookie).toBeDefined();
+        expect(cookie).toMatch(/Expires=Thu, 01 Jan 1970/);
+        expect(cookie).toMatch(/HttpOnly/);
+      }
+    });
+  });
+
+  describe('POST /api/v1/auth/google', () => {
+    const googlePayload = (overrides: Record<string, unknown> = {}) => ({
+      getPayload: () => ({
+        email: 'person@example.com',
+        email_verified: true,
+        name: 'Person',
+        picture: null,
+        ...overrides,
+      }),
+    });
+
+    it('rejects a Google account whose email is not verified', async () => {
+      mockVerifyIdToken.mockResolvedValue(googlePayload({ email_verified: false }));
+
+      const res = await request(app)
+        .post('/api/v1/auth/google')
+        .send({ credential: 'google-id-token' });
+
+      expect(res.status).toBe(401);
+      expect(res.body.message).toMatch(/not verified/i);
+      expect(prisma.user.findUnique).not.toHaveBeenCalled();
+    });
+
+    it('returns 401 when Google rejects the token', async () => {
+      mockVerifyIdToken.mockRejectedValue(new Error('Token used too late'));
+
+      const res = await request(app)
+        .post('/api/v1/auth/google')
+        .send({ credential: 'expired-token' });
+
+      expect(res.status).toBe(401);
+    });
+
+    it('signs in an existing user with a verified Google email', async () => {
+      mockVerifyIdToken.mockResolvedValue(googlePayload());
+      (prisma.user.findUnique as jest.Mock).mockResolvedValue({
+        id: 'user_g1',
+        email: 'person@example.com',
+        name: 'Person',
+        avatarUrl: 'https://example.com/a.png',
+        members: [],
+      });
+
+      const res = await request(app)
+        .post('/api/v1/auth/google')
+        .send({ credential: 'google-id-token' });
+
+      expect(res.status).toBe(200);
+      expect(res.body.user.email).toBe('person@example.com');
+      expect(res.headers['set-cookie']).toBeDefined();
     });
   });
 });

@@ -6,6 +6,7 @@ import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { stripe } from '../lib/stripe';
 import { logger } from '../lib/logger';
+import { generateUniqueSlug } from '../lib/slug';
 
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Validation Schemas
@@ -151,12 +152,8 @@ export const updateWorkspace = asyncHandler(
       throw new ApiError('Only owners can update workspace settings', 403);
     }
 
-    // Generate new slug
-    const slug = name
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, '-')
-      .replace(/-+/g, '-')
-      .trim();
+    // New slug, unique across workspaces (keeping our own current slug is fine)
+    const slug = await generateUniqueSlug(name, workspaceId);
 
     const workspace = await prisma.workspace.update({
       where: { id: workspaceId },

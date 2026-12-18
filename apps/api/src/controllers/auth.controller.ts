@@ -4,10 +4,16 @@ import { prisma } from "../lib/prisma";
 import ApiError from "../lib/ApiError";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
-import { generateAccessToken, generateRefreshToken, setTokenCookies, verifyRefreshToken } from "../lib/jwt";
+import { generateAccessToken, generateRefreshToken, setTokenCookies, clearTokenCookies, verifyRefreshToken } from "../lib/jwt";
+import { generateUniqueSlug } from "../lib/slug";
 import { OAuth2Client } from "google-auth-library";
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+
+// A real bcrypt hash (cost 12) of a random throwaway value. Comparing against it
+// when the email is unknown makes "no such user" take as long as "wrong password",
+// so response timing doesn't reveal which emails are registered.
+const DUMMY_PASSWORD_HASH = "$2b$12$O2.jYTSXCOsyeENPpc/jnOULx.eNsKAgE3S4i2GnaC9p8/aFJHPhK";
 
 
 
@@ -24,15 +30,8 @@ export const registerUser = asyncHandler(async (req: Request, res: Response) => 
   // 3. Hash password
   const hashedPassword = await bcrypt.hash(password, 12);
 
-  // 4. Generate workspace slug
-  const slug = workspaceName
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '-')
-    .replace(/-+/g, '-')
-    .trim();
-
-  const existingSlug = await prisma.workspace.findUnique({ where: { slug } });
-  const finalSlug = existingSlug ? `${slug}-${Date.now()}` : slug;
+  // 4. Generate a unique workspace slug
+  const finalSlug = await generateUniqueSlug(workspaceName);
 
   // 5. Create user + workspace + member in one transaction
   const { user, workspace } = await prisma.$transaction(async (tx) => {
@@ -104,11 +103,10 @@ export const loginUser = asyncHandler(async (req:Request, res:Response) => {
     },
   })
 
-  if(!user) throw new ApiError("Incorrect email or password", 404)
+  // Same status, message and (roughly) timing for unknown email and wrong password
+  const isPasswordValid = await bcrypt.compare(password, user?.password ?? DUMMY_PASSWORD_HASH)
 
-    const isPasswordValid = await bcrypt.compare(password, user.password)
-
-    if(!isPasswordValid) throw new ApiError("Incorrect email or password", 401 )
+  if (!user || !isPasswordValid) throw new ApiError("Incorrect email or password", 401)
 
       const accessToken = generateAccessToken({
         userId : user.id,
@@ -144,8 +142,7 @@ export const loginUser = asyncHandler(async (req:Request, res:Response) => {
 
 
 export const logout = asyncHandler(async (req: Request, res: Response) => {
-  res.clearCookie('access_token');
-  res.clearCookie('refresh_token');
+  clearTokenCookies(res);
   res.json({ message: 'Logged out successfully' });
 });
 
@@ -161,8 +158,14 @@ export const refreshToken = asyncHandler(
       throw new ApiError('No refresh token', 401);
     }
 
-    // Verify refresh token
-    const payload = verifyRefreshToken(token);
+    // Verify refresh token; an invalid or expired one is a 401, not a 500
+    let payload;
+    try {
+      payload = verifyRefreshToken(token);
+    } catch {
+      clearTokenCookies(res);
+      throw new ApiError('Session expired. Please log in again.', 401);
+    }
 
     // Check user still exists
     const user = await prisma.user.findUnique({
@@ -170,6 +173,7 @@ export const refreshToken = asyncHandler(
     });
 
     if (!user) {
+      clearTokenCookies(res);
       throw new ApiError('User no longer exists', 401);
     }
 
@@ -248,6 +252,11 @@ export const googleAuth = asyncHandler(async (req: Request, res: Response) => {
     throw new ApiError("Unable to extract Google user information", 400);
   }
 
+  // Accounts are matched by email, so only trust emails Google has verified
+  if (payload.email_verified !== true) {
+    throw new ApiError("Your Google account email is not verified", 401);
+  }
+
   const email = payload.email.toLowerCase();
   const name = payload.name || email.split("@")[0];
   const avatarUrl = payload.picture || null;
@@ -282,8 +291,8 @@ export const googleAuth = asyncHandler(async (req: Request, res: Response) => {
     const randomPassword = crypto.randomBytes(32).toString("hex");
     const hashedPassword = await bcrypt.hash(randomPassword, 12);
 
-    const baseSlug = name.toLowerCase().replace(/[^a-z0-9]/g, "-").replace(/-+/g, "-").trim() || "workspace";
-    const slug = `${baseSlug}-${Date.now()}`;
+    const workspaceName = `${name}'s Workspace`;
+    const slug = await generateUniqueSlug(workspaceName);
 
     const created = await prisma.$transaction(async (tx) => {
       const newUser = await tx.user.create({
@@ -297,7 +306,7 @@ export const googleAuth = asyncHandler(async (req: Request, res: Response) => {
 
       const newWorkspace = await tx.workspace.create({
         data: {
-          name: `${name}'s Workspace`,
+          name: workspaceName,
           slug,
           members: {
             create: {

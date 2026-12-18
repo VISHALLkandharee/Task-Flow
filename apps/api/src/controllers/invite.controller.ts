@@ -5,6 +5,7 @@ import ApiError from '../lib/ApiError';
 import { asyncHandler } from '../lib/asyncHandler';
 import { sendInviteEmail } from '../jobs/emailQueue';
 import { logger } from '../lib/logger';
+import { FREE_MEMBER_LIMIT } from '../lib/plans';
 import { z } from 'zod';
 
 const InviteSchema = z.object({
@@ -55,9 +56,9 @@ export const sendInvite = asyncHandler(
       },
     });
 
-    if (workspace?.plan === 'FREE' && (workspace._count.members || 0) >= 5) {
+    if (workspace?.plan === 'FREE' && (workspace._count.members || 0) >= FREE_MEMBER_LIMIT) {
       throw new ApiError(
-        'Free plan is limited to 5 members. Upgrade to Pro for unlimited members.',
+        `Free plan is limited to ${FREE_MEMBER_LIMIT} members. Upgrade to Pro for unlimited members.`,
         403,
       );
     }
@@ -210,13 +211,7 @@ export const acceptInvite = asyncHandler(
 
     const invite = await prisma.invite.findUnique({
       where: { token },
-      include: { 
-        workspace: {
-          include: {
-            _count: { select: { members: true } }
-          }
-        } 
-      },
+      include: { workspace: true },
     });
 
     if (!invite) throw new ApiError('Invite not found', 404);
@@ -225,11 +220,6 @@ export const acceptInvite = asyncHandler(
     }
     if (invite.expiresAt < new Date()) {
       throw new ApiError('Invite has expired', 400);
-    }
-
-    // Check free plan member limit before accepting
-    if (invite.workspace.plan === 'FREE' && invite.workspace._count.members >= 5) {
-      throw new ApiError('This workspace has reached its member limit on the Free plan.', 403);
     }
 
     // Check user not already a member
@@ -246,20 +236,35 @@ export const acceptInvite = asyncHandler(
       throw new ApiError('You are already a member of this workspace', 409);
     }
 
-    // Transaction: create member + update invite status
-    await prisma.$transaction([
-      prisma.member.create({
+    // One transaction, holding a lock on the workspace row: check the member
+    // limit, claim the invite (only if still pending), then add the member.
+    // This stops concurrent accepts from exceeding the limit or reusing an invite.
+    await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "workspaces" WHERE id = ${invite.workspaceId} FOR UPDATE`;
+
+      const memberCount = await tx.member.count({
+        where: { workspaceId: invite.workspaceId },
+      });
+      if (invite.workspace.plan === 'FREE' && memberCount >= FREE_MEMBER_LIMIT) {
+        throw new ApiError('This workspace has reached its member limit on the Free plan.', 403);
+      }
+
+      const claimed = await tx.invite.updateMany({
+        where: { id: invite.id, status: 'PENDING', expiresAt: { gt: new Date() } },
+        data: { status: 'ACCEPTED' },
+      });
+      if (claimed.count !== 1) {
+        throw new ApiError('Invite already used', 400);
+      }
+
+      await tx.member.create({
         data: {
           userId,
           workspaceId: invite.workspaceId,
           role: invite.role,
         },
-      }),
-      prisma.invite.update({
-        where: { token },
-        data: { status: 'ACCEPTED' },
-      }),
-    ]);
+      });
+    });
 
     res.json({
       message: `Successfully joined ${invite.workspace.name}!`,

@@ -1,32 +1,23 @@
 import { Queue } from 'bullmq';
+import { Resend } from 'resend';
 import { redis } from '../lib/redis';
 import { logger } from '../lib/logger';
+import {
+  renderInviteEmail,
+  renderWelcomeEmail,
+  InviteEmailInput,
+  WelcomeEmailInput,
+  TaskAssignedEmailInput,
+  TaskDueReminderEmailInput,
+} from './emailTemplates';
 
 // ─────────────────────────────────────────
 // Types for our email jobs
 // ─────────────────────────────────────────
-interface InviteEmailData {
-  to: string;
-  inviterName: string;
-  workspaceName: string;
-  inviteToken: string;
-}
-
-interface WelcomeEmailData {
-  to: string;
-  name: string;
-  workspaceName: string;
-}
-
-export interface TaskAssignedEmailData {
-  to: string;
-  assigneeName: string;
-  assignerName: string;
-  taskTitle: string;
-  projectName: string;
-  workspaceName: string;
-  taskUrl: string;
-}
+type InviteEmailData = InviteEmailInput & { to: string };
+type WelcomeEmailData = WelcomeEmailInput & { to: string };
+export type TaskAssignedEmailData = TaskAssignedEmailInput & { to: string };
+export type TaskDueReminderEmailData = TaskDueReminderEmailInput & { to: string };
 
 // ─────────────────────────────────────────
 // Create the Queue
@@ -45,55 +36,19 @@ export const emailQueue = new Queue('emails', {
   },
 });
 
-// ─────────────────────────────────────────
-// Helper functions to add jobs to queue
-import { Resend } from 'resend';
-
 const resend = new Resend(process.env.RESEND_API_KEY);
-const BASE_URL = process.env.CLIENT_URL || 'http://localhost:3000';
 const DEFAULT_FROM = process.env.EMAIL_FROM || 'TaskFlow <onboarding@resend.dev>';
 
 // ─────────────────────────────────────────
-// Helper functions to add jobs to queue
-// With automatic direct fallback if Redis is down or at quota limit
+// Invite email: sent directly (not queued) so the caller can tell the
+// inviter whether delivery worked and fall back to a share link if not.
 // ─────────────────────────────────────────
 export const sendInviteEmail = async (
   data: InviteEmailData
 ): Promise<{ success: boolean; error?: string }> => {
   try {
-    const inviteUrl = `${BASE_URL}/invite/${data.inviteToken}`;
-    const result = await resend.emails.send({
-      from: DEFAULT_FROM,
-      to: data.to,
-      subject: `${data.inviterName} invited you to ${data.workspaceName}`,
-      html: `
-        <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto;">
-          <h2 style="color: #4f46e5;">You're invited to join ${data.workspaceName}!</h2>
-          <p style="color: #6b7280;">
-            ${data.inviterName} has invited you to collaborate on TaskFlow.
-          </p>
-          <a
-            href="${inviteUrl}"
-            style="
-              display: inline-block;
-              background: #4f46e5;
-              color: white;
-              padding: 12px 24px;
-              border-radius: 8px;
-              text-decoration: none;
-              font-weight: bold;
-              margin: 16px 0;
-            "
-          >
-            Accept Invitation
-          </a>
-          <p style="color: #9ca3af; font-size: 13px;">
-            This invite expires in 24 hours.
-            If you didn't expect this, you can ignore this email.
-          </p>
-        </div>
-      `,
-    });
+    const { subject, html } = renderInviteEmail(data);
+    const result = await resend.emails.send({ from: DEFAULT_FROM, to: data.to, subject, html });
 
     if (result.error) {
       logger.warn({ error: result.error, to: data.to }, 'Resend returned error for invite email');
@@ -108,6 +63,10 @@ export const sendInviteEmail = async (
   }
 };
 
+// ─────────────────────────────────────────
+// Queued emails, with a direct-send fallback for the welcome email
+// if Redis is down or at its quota limit
+// ─────────────────────────────────────────
 export const sendWelcomeEmail = async (data: WelcomeEmailData) => {
   try {
     await emailQueue.add('welcome-email', data);
@@ -115,33 +74,8 @@ export const sendWelcomeEmail = async (data: WelcomeEmailData) => {
   } catch (err: any) {
     logger.warn({ err: err.message, to: data.to }, 'Redis queue error — sending welcome email directly via Resend');
     try {
-      await resend.emails.send({
-        from: DEFAULT_FROM,
-        to: data.to,
-        subject: `Welcome to TaskFlow, ${data.name}!`,
-        html: `
-          <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto;">
-            <h2 style="color: #4f46e5;">Welcome to TaskFlow! 🎉</h2>
-            <p style="color: #6b7280;">
-              Hi ${data.name}, you've successfully joined <strong>${data.workspaceName}</strong>.
-            </p>
-            <a
-              href="${BASE_URL}/dashboard"
-              style="
-                display: inline-block;
-                background: #4f46e5;
-                color: white;
-                padding: 12px 24px;
-                border-radius: 8px;
-                text-decoration: none;
-                font-weight: bold;
-              "
-            >
-              Go to Dashboard
-            </a>
-          </div>
-        `,
-      });
+      const { subject, html } = renderWelcomeEmail(data);
+      await resend.emails.send({ from: DEFAULT_FROM, to: data.to, subject, html });
     } catch (sendErr: any) {
       logger.error({ err: sendErr.message, to: data.to }, 'Direct welcome email delivery failed');
     }
@@ -153,22 +87,9 @@ export const sendTaskAssignedEmail = async (data: TaskAssignedEmailData) => {
     await emailQueue.add('task-assigned-email', data);
     logger.info({ to: data.to, taskTitle: data.taskTitle }, 'Task assigned email job queued');
   } catch (err: any) {
-    logger.warn({ err: err.message, to: data.to }, 'Redis queue error — sending task assigned email directly via Resend');
+    logger.warn({ err: err.message, to: data.to }, 'Redis queue error — task assigned email skipped');
   }
 };
-
-// ─────────────────────────────────────────
-// Due Date Reminder Email
-// ─────────────────────────────────────────
-export interface TaskDueReminderEmailData {
-  to: string;
-  assigneeName: string;
-  taskTitle: string;
-  projectName: string;
-  workspaceName: string;
-  taskUrl: string;
-  dueDate: string; // human-readable date, e.g. "June 3, 2026"
-}
 
 export const sendTaskDueReminderEmail = async (data: TaskDueReminderEmailData) => {
   try {

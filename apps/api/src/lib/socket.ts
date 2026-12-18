@@ -66,20 +66,36 @@ export const initSocket = (httpServer: HttpServer): SocketServer => {
     });
 
     // Handle client marking notifications as read
+    // Errors must be caught here: a rejected promise in a socket handler is an
+    // unhandled rejection, which would otherwise crash the whole process.
     socket.on('notifications:read', async () => {
-      const { prisma } = await import('./prisma');
-      await prisma.notification.updateMany({
-        where: { userId, read: false },
-        data: { read: true },
-      });
-      // Confirm back to client
-      socket.emit('notifications:cleared');
+      try {
+        const { prisma } = await import('./prisma');
+        await prisma.notification.updateMany({
+          where: { userId, read: false },
+          data: { read: true },
+        });
+        // Confirm back to client
+        socket.emit('notifications:cleared');
+      } catch (err: any) {
+        logger.error({ err: err?.message, userId }, 'Failed to mark notifications as read');
+      }
     });
   });
 
   logger.info('Socket.io server initialized');
   return io;
 };
+
+// ─────────────────────────────────────────
+// Close Socket.io: disconnects clients and also closes
+// the underlying HTTP server (used during shutdown)
+// ─────────────────────────────────────────
+export const closeSocket = (): Promise<void> =>
+  new Promise((resolve) => {
+    if (!io) return resolve();
+    io.close(() => resolve());
+  });
 
 // ─────────────────────────────────────────
 // Get io instance from anywhere in the app
