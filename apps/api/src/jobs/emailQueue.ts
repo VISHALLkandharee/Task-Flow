@@ -1,7 +1,7 @@
 import { Queue } from 'bullmq';
-import { Resend } from 'resend';
 import { redis } from '../lib/redis';
 import { logger } from '../lib/logger';
+import { getResend, EMAIL_FROM } from '../lib/resend';
 import {
   renderInviteEmail,
   renderWelcomeEmail,
@@ -36,9 +36,6 @@ export const emailQueue = new Queue('emails', {
   },
 });
 
-const resend = new Resend(process.env.RESEND_API_KEY);
-const DEFAULT_FROM = process.env.EMAIL_FROM || 'TaskFlow <onboarding@resend.dev>';
-
 // ─────────────────────────────────────────
 // Invite email: sent directly (not queued) so the caller can tell the
 // inviter whether delivery worked and fall back to a share link if not.
@@ -46,9 +43,14 @@ const DEFAULT_FROM = process.env.EMAIL_FROM || 'TaskFlow <onboarding@resend.dev>
 export const sendInviteEmail = async (
   data: InviteEmailData
 ): Promise<{ success: boolean; error?: string }> => {
+  const resend = getResend();
+  if (!resend) {
+    return { success: false, error: 'Email is not configured' };
+  }
+
   try {
     const { subject, html } = renderInviteEmail(data);
-    const result = await resend.emails.send({ from: DEFAULT_FROM, to: data.to, subject, html });
+    const result = await resend.emails.send({ from: EMAIL_FROM, to: data.to, subject, html });
 
     if (result.error) {
       logger.warn({ error: result.error, to: data.to }, 'Resend returned error for invite email');
@@ -72,10 +74,16 @@ export const sendWelcomeEmail = async (data: WelcomeEmailData) => {
     await emailQueue.add('welcome-email', data);
     logger.info({ to: data.to }, 'Welcome email job queued');
   } catch (err: any) {
+    const resend = getResend();
+    if (!resend) {
+      logger.warn({ err: err.message, to: data.to }, 'Redis queue error and email not configured — welcome email skipped');
+      return;
+    }
+
     logger.warn({ err: err.message, to: data.to }, 'Redis queue error — sending welcome email directly via Resend');
     try {
       const { subject, html } = renderWelcomeEmail(data);
-      await resend.emails.send({ from: DEFAULT_FROM, to: data.to, subject, html });
+      await resend.emails.send({ from: EMAIL_FROM, to: data.to, subject, html });
     } catch (sendErr: any) {
       logger.error({ err: sendErr.message, to: data.to }, 'Direct welcome email delivery failed');
     }

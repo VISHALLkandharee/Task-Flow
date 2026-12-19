@@ -1,7 +1,7 @@
 import { Worker, Job } from 'bullmq';
-import { Resend } from 'resend';
 import { redis } from '../lib/redis';
 import { logger } from '../lib/logger';
+import { getResend, EMAIL_FROM } from '../lib/resend';
 import {
   RenderedEmail,
   renderInviteEmail,
@@ -9,9 +9,6 @@ import {
   renderTaskAssignedEmail,
   renderTaskDueReminderEmail,
 } from './emailTemplates';
-
-const resend = new Resend(process.env.RESEND_API_KEY);
-const FROM = process.env.EMAIL_FROM || 'TaskFlow <onboarding@resend.dev>';
 
 // Job name -> template. Job data is the template input plus `to`.
 const RENDERERS: Record<string, (data: any) => RenderedEmail> = {
@@ -36,8 +33,16 @@ export const emailWorker = new Worker(
     }
 
     const { to } = job.data;
+
+    // No API key: skip instead of failing, since retrying can't help
+    const resend = getResend();
+    if (!resend) {
+      logger.warn({ to, jobName: job.name, jobId: job.id }, 'Email not configured, skipping');
+      return;
+    }
+
     const { subject, html } = render(job.data);
-    const result = await resend.emails.send({ from: FROM, to, subject, html });
+    const result = await resend.emails.send({ from: EMAIL_FROM, to, subject, html });
 
     if (result.error) {
       logger.error({ error: result.error, to, jobName: job.name }, 'Failed to deliver email');
