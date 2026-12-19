@@ -1,9 +1,11 @@
-﻿import { Request, Response } from 'express';
+import { Request, Response } from 'express';
 import crypto from 'crypto';
 import { prisma } from '../lib/prisma';
 import ApiError from '../lib/ApiError';
 import { asyncHandler } from '../lib/asyncHandler';
 import { sendInviteEmail } from '../jobs/emailQueue';
+import { logger } from '../lib/logger';
+import { FREE_MEMBER_LIMIT } from '../lib/plans';
 import { z } from 'zod';
 
 const InviteSchema = z.object({
@@ -12,9 +14,9 @@ const InviteSchema = z.object({
   role: z.enum(['ADMIN', 'MEMBER']).optional(),
 });
 
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-// POST /invites â€” send an invite
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─────────────────────────────────────────
+// POST /invites — send an invite
+// ─────────────────────────────────────────
 export const sendInvite = asyncHandler(
   async (req: Request, res: Response) => {
     const userId = req.user!.userId;
@@ -27,7 +29,7 @@ export const sendInvite = asyncHandler(
 
     const { email, workspaceId, role } = result.data;
 
-    // Check current user's role â€” only OWNER/ADMIN can invite
+    // Check current user's role — only OWNER/ADMIN can invite
     const currentMember = await prisma.member.findUnique({
       where: {
         userId_workspaceId: { userId, workspaceId },
@@ -54,9 +56,9 @@ export const sendInvite = asyncHandler(
       },
     });
 
-    if (workspace?.plan === 'FREE' && (workspace._count.members || 0) >= 5) {
+    if (workspace?.plan === 'FREE' && (workspace._count.members || 0) >= FREE_MEMBER_LIMIT) {
       throw new ApiError(
-        'Free plan is limited to 5 members. Upgrade to Pro for unlimited members.',
+        `Free plan is limited to ${FREE_MEMBER_LIMIT} members. Upgrade to Pro for unlimited members.`,
         403,
       );
     }
@@ -90,43 +92,72 @@ export const sendInvite = asyncHandler(
       },
     });
 
+    // Generate secure token and expiry (24 hours)
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+
+    let invite;
     if (existingInvite) {
-      throw new ApiError('An invite has already been sent to this email', 409);
+      // Re-issue / refresh existing invite so owner can re-invite without 409 error
+      invite = await prisma.invite.update({
+        where: { id: existingInvite.id },
+        data: {
+          token,
+          expiresAt,
+          role: role || existingInvite.role,
+        },
+      });
+    } else {
+      // Create new invite in DB
+      invite = await prisma.invite.create({
+        data: {
+          email,
+          token,
+          role: role || 'MEMBER',
+          status: 'PENDING',
+          expiresAt,
+          workspaceId,
+          invitedById: userId,
+        },
+      });
     }
 
-    // Generate secure token
-    const token = crypto.randomBytes(32).toString('hex');
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
+    const inviteUrl = `${process.env.CLIENT_URL || 'http://localhost:3000'}/invite/${token}`;
 
-    // Create invite in DB
-    const invite = await prisma.invite.create({
-      data: {
-        email,
-        token,
-        role: role || 'MEMBER',
-        status: 'PENDING',
-        expiresAt,
-        workspaceId,
-        invitedById: userId,
-      },
-    });
-
-    // Queue email â€” non-blocking, instant response
-    await sendInviteEmail({
+    // Send email via Resend
+    const emailResult = await sendInviteEmail({
       to: email,
       inviterName: currentMember.user.name,
       workspaceName: currentMember.workspace.name,
       inviteToken: token,
     });
 
+    const isSandboxLimitation =
+      !emailResult.success &&
+      (emailResult.error?.includes('testing emails to your own email address') ||
+        emailResult.error?.includes('verify a domain') ||
+        emailResult.error?.includes('domain at resend.com'));
+
+    const message = emailResult.success
+      ? `Invitation email successfully sent to ${email}`
+      : isSandboxLimitation
+        ? `Invite created for ${email}. (Resend test mode limits emails to the verified owner. Direct join link generated below.)`
+        : `Invite created for ${email}. You can share the link directly: ${inviteUrl}`;
+
     res.status(201).json({
-      message: `Invite sent to ${email}`,
+      success: true,
+      emailSent: emailResult.success,
+      emailError: emailResult.error || null,
+      isSandboxLimitation: !!isSandboxLimitation,
+      message,
       invite: {
         id: invite.id,
         email: invite.email,
         role: invite.role,
         expiresAt: invite.expiresAt,
+        token: invite.token,
       },
+      inviteUrl,
     });
   }
 );
@@ -180,13 +211,7 @@ export const acceptInvite = asyncHandler(
 
     const invite = await prisma.invite.findUnique({
       where: { token },
-      include: { 
-        workspace: {
-          include: {
-            _count: { select: { members: true } }
-          }
-        } 
-      },
+      include: { workspace: true },
     });
 
     if (!invite) throw new ApiError('Invite not found', 404);
@@ -195,11 +220,6 @@ export const acceptInvite = asyncHandler(
     }
     if (invite.expiresAt < new Date()) {
       throw new ApiError('Invite has expired', 400);
-    }
-
-    // Check free plan member limit before accepting
-    if (invite.workspace.plan === 'FREE' && invite.workspace._count.members >= 5) {
-      throw new ApiError('This workspace has reached its member limit on the Free plan.', 403);
     }
 
     // Check user not already a member
@@ -216,20 +236,35 @@ export const acceptInvite = asyncHandler(
       throw new ApiError('You are already a member of this workspace', 409);
     }
 
-    // Transaction: create member + update invite status
-    await prisma.$transaction([
-      prisma.member.create({
+    // One transaction, holding a lock on the workspace row: check the member
+    // limit, claim the invite (only if still pending), then add the member.
+    // This stops concurrent accepts from exceeding the limit or reusing an invite.
+    await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "workspaces" WHERE id = ${invite.workspaceId} FOR UPDATE`;
+
+      const memberCount = await tx.member.count({
+        where: { workspaceId: invite.workspaceId },
+      });
+      if (invite.workspace.plan === 'FREE' && memberCount >= FREE_MEMBER_LIMIT) {
+        throw new ApiError('This workspace has reached its member limit on the Free plan.', 403);
+      }
+
+      const claimed = await tx.invite.updateMany({
+        where: { id: invite.id, status: 'PENDING', expiresAt: { gt: new Date() } },
+        data: { status: 'ACCEPTED' },
+      });
+      if (claimed.count !== 1) {
+        throw new ApiError('Invite already used', 400);
+      }
+
+      await tx.member.create({
         data: {
           userId,
           workspaceId: invite.workspaceId,
           role: invite.role,
         },
-      }),
-      prisma.invite.update({
-        where: { token },
-        data: { status: 'ACCEPTED' },
-      }),
-    ]);
+      });
+    });
 
     res.json({
       message: `Successfully joined ${invite.workspace.name}!`,
@@ -270,5 +305,36 @@ export const getWorkspaceInvites = asyncHandler(
     });
 
     res.json({ invites });
+  }
+);
+
+// ─────────────────────────────────────────
+// DELETE /invites/:id — revoke/cancel invite
+// ─────────────────────────────────────────
+export const revokeInvite = asyncHandler(
+  async (req: Request, res: Response) => {
+    const userId = req.user!.userId;
+    const inviteId = req.params.id as string;
+
+    const invite = await prisma.invite.findUnique({
+      where: { id: inviteId },
+    });
+    if (!invite) throw new ApiError('Invite not found', 404);
+
+    const requester = await prisma.member.findUnique({
+      where: {
+        userId_workspaceId: { userId, workspaceId: invite.workspaceId },
+      },
+    });
+
+    if (!requester || !['OWNER', 'ADMIN'].includes(requester.role)) {
+      throw new ApiError('Only workspace owners or admins can revoke invites', 403);
+    }
+
+    await prisma.invite.delete({
+      where: { id: inviteId },
+    });
+
+    res.json({ message: 'Invite revoked successfully' });
   }
 );

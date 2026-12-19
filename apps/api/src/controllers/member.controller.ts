@@ -123,7 +123,18 @@ export const removeMember = asyncHandler(
       throw new ApiError('Cannot remove the workspace owner', 403);
     }
 
-    await prisma.member.delete({ where: { id: memberId } });
+    // Remove the member and unassign their tasks in this workspace, so they
+    // stop receiving notifications and due-date emails about it.
+    await prisma.$transaction([
+      prisma.task.updateMany({
+        where: {
+          assigneeId: targetMember.userId,
+          project: { workspaceId: targetMember.workspaceId },
+        },
+        data: { assigneeId: null },
+      }),
+      prisma.member.delete({ where: { id: memberId } }),
+    ]);
 
     res.json({ message: 'Member removed successfully' });
   }

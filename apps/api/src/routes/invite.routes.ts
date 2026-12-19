@@ -4,6 +4,7 @@ import {
   getInvite,
   acceptInvite,
   getWorkspaceInvites,
+  revokeInvite,
 } from '../controllers/invite.controller';
 import protectUser from '../middlewares/Protect_User';
 
@@ -17,5 +18,6 @@ router.use(protectUser);
 router.post('/', sendInvite);
 router.post('/:token/accept', acceptInvite);
 router.get('/', getWorkspaceInvites);
+router.delete('/:id', revokeInvite);
 
 export default router;

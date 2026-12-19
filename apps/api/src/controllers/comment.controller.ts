@@ -3,6 +3,7 @@ import { prisma } from '../lib/prisma';
 import ApiError from '../lib/ApiError';
 import { asyncHandler } from '../lib/asyncHandler';
 import { notify } from '../lib/notify';
+import { requireTaskAccess } from '../lib/access';
 import { z } from 'zod';
 
 const CreateCommentSchema = z.object({
@@ -15,8 +16,12 @@ const CreateCommentSchema = z.object({
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 export const getComments = asyncHandler(
   async (req: Request, res: Response) => {
-    const taskId = req.query.taskId as string;
-    if (!taskId) throw new ApiError('taskId is required', 400);
+    const userId = req.user!.userId;
+    const taskId = req.query.taskId;
+    if (!taskId || typeof taskId !== 'string') throw new ApiError('taskId is required', 400);
+
+    // Only members of the task's workspace may read its comments
+    await requireTaskAccess(userId, taskId);
 
     const comments = await prisma.comment.findMany({
       where: { taskId },
@@ -50,28 +55,8 @@ export const createComment = asyncHandler(
 
     const { content, taskId } = result.data;
 
-    // Get task with assignee and creator
-    const task = await prisma.task.findUnique({
-      where: { id: taskId, deletedAt: null },
-      include: {
-        project: {
-          include: { workspace: true },
-        },
-      },
-    });
-
-    if (!task) throw new ApiError('Task not found', 404);
-
-    // Verify user is member of workspace
-    const member = await prisma.member.findUnique({
-      where: {
-        userId_workspaceId: {
-          userId,
-          workspaceId: task.project.workspaceId,
-        },
-      },
-    });
-    if (!member) throw new ApiError('Access denied', 403);
+    // Verify the task exists and the user is a member of its workspace
+    const { task } = await requireTaskAccess(userId, taskId);
 
     // Create comment
     const comment = await prisma.comment.create({

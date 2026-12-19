@@ -65,3 +65,17 @@ export function useUpdateRole() {
     },
   });
 }
+
+export function useRevokeInvite() {
+  const queryClient = useQueryClient();
+  const { workspace } = useAuthStore();
+
+  return useMutation({
+    mutationFn: (id: string) => invitesApi.revoke(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: ['invites', workspace?.id],
+      });
+    },
+  });
+}

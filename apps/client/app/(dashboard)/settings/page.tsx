@@ -12,11 +12,13 @@ import {
   Trash2,
   Loader2,
   CheckCircle,
+  LogOut,
 } from "lucide-react";
 import { useAuthStore } from "@/store/authStore";
 import { useQueryClient } from "@tanstack/react-query";
 import { settingsApi } from "@/lib/api/settings";
 import { disconnectSocket } from "@/lib/socket";
+import GoogleConfirmButton from "@/components/auth/GoogleConfirmButton";
 import { cn } from "@/lib/utils";
 
 // ─────────────────────────────────────────
@@ -29,7 +31,8 @@ const ProfileSchema = z.object({
 
 const PasswordSchema = z
   .object({
-    currentPassword: z.string().min(1, "Required"),
+    // Required only when confirming with the current password (checked on submit)
+    currentPassword: z.string().optional(),
     newPassword: z
       .string()
       .min(8, "At least 8 characters")
@@ -154,7 +157,7 @@ function Section({
 // Main Settings Page
 // ─────────────────────────────────────────
 export default function SettingsPage() {
-  const { user, workspace, setUser, setWorkspace, workspaces, setWorkspaces } = useAuthStore();
+  const { user, workspace, setUser, setWorkspace, workspaces, setWorkspaces, logout } = useAuthStore();
   const queryClient = useQueryClient();
   const router = useRouter();
 
@@ -191,7 +194,9 @@ export default function SettingsPage() {
       setProfileSuccess("Profile updated successfully!");
     } catch (err: any) {
       setProfileError(
-        err.response?.data?.error?.message || "Failed to update profile",
+        err.response?.data?.message ||
+        err.response?.data?.error?.message ||
+        "Failed to update profile",
       );
     } finally {
       setProfileLoading(false);
@@ -207,22 +212,74 @@ export default function SettingsPage() {
     resolver: zodResolver(PasswordSchema),
   });
 
+  // Google sign-in accounts have no password (hasPassword === false); older
+  // ones have a random one they never knew. Both confirm with Google instead.
+  const hasPassword = user?.hasPassword !== false;
+  const googleEnabled = Boolean(process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID);
+  const [googleCredential, setGoogleCredential] = useState<string | null>(null);
+  const [confirmWithGoogle, setConfirmWithGoogle] = useState(false);
+
   const onPasswordSubmit = async (data: PasswordInput) => {
+    setPasswordError("");
+    setPasswordSuccess("");
+
+    if (!googleCredential) {
+      if (!hasPassword) {
+        setPasswordError("Confirm with Google first.");
+        return;
+      }
+      if (!data.currentPassword) {
+        passwordForm.setError("currentPassword", { message: "Required" });
+        return;
+      }
+    }
+
     try {
       setPasswordLoading(true);
-      setPasswordError("");
-      setPasswordSuccess("");
 
-      await settingsApi.changePassword(data);
+      const result = await settingsApi.changePassword({
+        newPassword: data.newPassword,
+        confirmPassword: data.confirmPassword,
+        ...(googleCredential
+          ? { googleCredential }
+          : { currentPassword: data.currentPassword }),
+      });
 
-      setPasswordSuccess("Password changed successfully!");
+      setPasswordSuccess(result.message || "Password changed successfully!");
+      if (user && !hasPassword) setUser({ ...user, hasPassword: true });
+      setGoogleCredential(null);
+      setConfirmWithGoogle(false);
       passwordForm.reset();
     } catch (err: any) {
       setPasswordError(
-        err.response?.data?.error?.message || "Failed to change password",
+        err.response?.data?.message ||
+        err.response?.data?.error?.message ||
+        "Failed to change password",
       );
     } finally {
       setPasswordLoading(false);
+    }
+  };
+
+  // ── Sessions ──
+  const [signingOutAll, setSigningOutAll] = useState(false);
+  const [sessionsError, setSessionsError] = useState("");
+
+  const handleLogoutAll = async () => {
+    try {
+      setSigningOutAll(true);
+      setSessionsError("");
+      await settingsApi.logoutAllDevices();
+      disconnectSocket();
+      logout();
+      window.location.href = "/login";
+    } catch (err: any) {
+      setSessionsError(
+        err.response?.data?.message ||
+          err.response?.data?.error?.message ||
+          "Failed to sign out of all devices",
+      );
+      setSigningOutAll(false);
     }
   };
 
@@ -265,7 +322,9 @@ export default function SettingsPage() {
       setWorkspaceSuccess("Workspace updated successfully!");
     } catch (err: any) {
       setWorkspaceError(
-        err.response?.data?.error?.message || "Failed to update workspace",
+        err.response?.data?.message ||
+        err.response?.data?.error?.message ||
+        "Failed to update workspace",
       );
     } finally {
       setWorkspaceLoading(false);
@@ -308,7 +367,9 @@ export default function SettingsPage() {
       }
     } catch (err: any) {
       setDeleteError(
-        err.response?.data?.error?.message || "Failed to delete workspace",
+        err.response?.data?.message ||
+        err.response?.data?.error?.message ||
+        "Failed to delete workspace",
       );
       setDeleteLoading(false);
     }
@@ -362,11 +423,15 @@ export default function SettingsPage() {
         </form>
       </Section>
 
-      {/* ── Change Password ── */}
+      {/* ── Change / Set Password ── */}
       <Section
         icon={Lock}
-        title="Change Password"
-        description="Make sure your password is strong and unique"
+        title={hasPassword ? "Change Password" : "Set a Password"}
+        description={
+          hasPassword
+            ? "Changing your password signs you out on your other devices"
+            : "You signed up with Google. Add a password to also log in with your email."
+        }
       >
         <form
           onSubmit={passwordForm.handleSubmit(onPasswordSubmit)}
@@ -375,13 +440,63 @@ export default function SettingsPage() {
           {passwordSuccess && <SuccessMsg message={passwordSuccess} />}
           {passwordError && <ErrorMsg message={passwordError} />}
 
-          <Input
-            label="Current Password"
-            type="password"
-            placeholder="••••••••"
-            error={passwordForm.formState.errors.currentPassword?.message}
-            {...passwordForm.register("currentPassword")}
-          />
+          {googleCredential ? (
+            <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-green-50 border border-green-200 text-sm text-green-700">
+              <span className="flex items-center gap-2">
+                <CheckCircle size={14} />
+                Confirmed with Google
+              </span>
+              <button
+                type="button"
+                onClick={() => setGoogleCredential(null)}
+                className="text-xs underline cursor-pointer"
+              >
+                Undo
+              </button>
+            </div>
+          ) : hasPassword && !confirmWithGoogle ? (
+            <div className="space-y-1.5">
+              <Input
+                label="Current Password"
+                type="password"
+                placeholder="••••••••"
+                error={passwordForm.formState.errors.currentPassword?.message}
+                {...passwordForm.register("currentPassword")}
+              />
+              {googleEnabled && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmWithGoogle(true)}
+                  className="text-xs text-indigo-600 hover:underline cursor-pointer"
+                >
+                  Signed up with Google? Confirm with Google instead
+                </button>
+              )}
+            </div>
+          ) : googleEnabled ? (
+            <div className="space-y-2">
+              <p className="text-sm text-gray-600">First, confirm it&apos;s you:</p>
+              <GoogleConfirmButton
+                onCredential={(credential) => {
+                  setPasswordError("");
+                  setGoogleCredential(credential);
+                }}
+                onError={setPasswordError}
+              />
+              {hasPassword && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmWithGoogle(false)}
+                  className="text-xs text-gray-500 hover:underline cursor-pointer"
+                >
+                  Use my current password instead
+                </button>
+              )}
+            </div>
+          ) : (
+            <ErrorMsg message="Google sign-in isn't available right now, so a password can't be set." />
+          )}
+
           <Input
             label="New Password"
             type="password"
@@ -399,15 +514,39 @@ export default function SettingsPage() {
 
           <button
             type="submit"
-            disabled={passwordLoading}
+            disabled={passwordLoading || (!hasPassword && !googleCredential)}
             className="flex items-center gap-2 px-4 py-2 bg-indigo-600
             text-white rounded-lg text-sm font-medium hover:bg-indigo-700
-            disabled:opacity-50 transition-colors"
+            disabled:opacity-50 transition-colors cursor-pointer disabled:cursor-not-allowed"
           >
             {passwordLoading && <Loader2 size={14} className="animate-spin" />}
-            {passwordLoading ? "Changing..." : "Change Password"}
+            {passwordLoading
+              ? "Saving..."
+              : hasPassword
+                ? "Change Password"
+                : "Set Password"}
           </button>
         </form>
+      </Section>
+
+      {/* ── Sessions ── */}
+      <Section
+        icon={LogOut}
+        title="Sessions"
+        description="Signed in somewhere you no longer use? Sign out of TaskFlow on every device, including this one."
+      >
+        {sessionsError && <div className="mb-4"><ErrorMsg message={sessionsError} /></div>}
+        <button
+          type="button"
+          onClick={handleLogoutAll}
+          disabled={signingOutAll}
+          className="flex items-center gap-2 px-4 py-2 border border-gray-300
+          text-gray-700 rounded-lg text-sm font-medium hover:bg-gray-50
+          disabled:opacity-50 transition-colors cursor-pointer disabled:cursor-not-allowed"
+        >
+          {signingOutAll && <Loader2 size={14} className="animate-spin" />}
+          {signingOutAll ? "Signing out..." : "Sign out of all devices"}
+        </button>
       </Section>
 
       {/* ── Workspace Settings ── */}

@@ -19,17 +19,32 @@ import settingsRoutes from './routes/setting.routes';
 import commentRoutes from './routes/comment.routes';
 import healthRoutes from './routes/health.routes';
 import { rateLimiter } from './middlewares/Rate_Limiter';
-import ErrorHandlerMiddleware from './middlewares/Error_Handler';
+import ErrorHandlerMiddleware, { notFoundHandler } from './middlewares/Error_Handler';
 
-// Initialize background jobs only in non-test environments
-if (process.env.NODE_ENV !== 'test') {
-  require('./jobs/emailWorker');
-  require('./jobs/cronQueue');
-  require('./jobs/cronWorker');
-}
+// Background workers (email, cron) are started by server.ts, not here,
+// so importing the app (e.g. in tests) never opens queue connections.
+
+/**
+ * How many reverse proxies sit in front of the API. Express uses this to pick
+ * the real client IP out of X-Forwarded-For for `req.ip` (used by rate limiting).
+ * Defaults to 1 in production (Railway's edge proxy) and off elsewhere.
+ * Override with TRUST_PROXY=<number> | true | false | <comma-separated subnets>.
+ */
+export const resolveTrustProxy = (
+  value = process.env.TRUST_PROXY,
+  nodeEnv = process.env.NODE_ENV
+): boolean | number | string => {
+  if (value === undefined || value.trim() === '') return nodeEnv === 'production' ? 1 : false;
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  const hops = Number(value);
+  if (Number.isInteger(hops) && hops >= 0) return hops;
+  return value;
+};
 
 const app = express();
 
+app.set('trust proxy', resolveTrustProxy());
 app.use(helmet());
 app.use(
   cors({
@@ -51,14 +66,13 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 
-// Apply rate limiting to all requests (except in tests / Webhook)
-if (process.env.NODE_ENV !== 'test') {
-  app.use(rateLimiter);
-}
-
-// Health check endpoints
+// Health check endpoints (exempt from rate limiting and logging overhead)
 app.use('/health', healthRoutes);
 app.use('/api/v1/health', healthRoutes);
+
+// Rate limiting for everything below (webhook and health checks are above, so exempt).
+// The limiter skips itself in the test environment.
+app.use(rateLimiter);
 
 app.get('/', (_req, res) => {
   res.json({ message: 'TaskFlow API is running!', docs: '/api/v1' });
@@ -76,7 +90,8 @@ app.use('/api/v1/notifications', notificationRoutes);
 app.use('/api/v1/settings', settingsRoutes);
 app.use('/api/v1/comments', commentRoutes);
 
-// Centralized error handler
+// Unmatched routes -> JSON 404, then the centralized error handler
+app.use(notFoundHandler);
 app.use(ErrorHandlerMiddleware);
 
 export default app;

@@ -6,6 +6,8 @@ interface User {
   name: string;
   email: string;
   avatarUrl?: string;
+  /** False for Google sign-in accounts that haven't set a password (from /auth/me). */
+  hasPassword?: boolean;
 }
 
 interface Workspace {

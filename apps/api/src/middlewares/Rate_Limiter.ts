@@ -1,45 +1,82 @@
 import { Request, Response, NextFunction } from 'express';
 import { redis } from '../lib/redis';
 import ApiError from '../lib/ApiError';
+import { logger } from '../lib/logger';
 
-const WINDOW_SECONDS = 60;
-const MAX_REQUESTS = 100;
+// INCR and EXPIRE in one atomic step. Running them as two separate commands
+// can leave a key without a TTL (if the process dies in between), which would
+// block that client forever.
+const INCR_WITH_TTL = `
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+  redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return count
+`;
 
-const resolveIp = (req: Request): string => {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string') return forwarded.split(',')[0].trim();
-  if (Array.isArray(forwarded)) return forwarded[0] || req.ip || 'unknown';
-  return req.ip || req.socket.remoteAddress || 'unknown';
-};
+interface RateLimiterOptions {
+  /** Distinguishes limiters that share Redis, e.g. "global" vs "auth". */
+  prefix: string;
+  windowSeconds: number;
+  max: number;
+  message?: string;
+  /** Skip the limiter (defaults to skipping in the test environment). */
+  skip?: (req: Request) => boolean;
+}
 
-export const rateLimiter = async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const ip = resolveIp(req);
-    const key = `rl:${ip}`;
-    const now = Date.now();
-    const windowStart = now - WINDOW_SECONDS * 1000;
+/**
+ * Fixed-window rate limiter backed by Redis.
+ *
+ * The client IP comes from `req.ip`, which Express derives from X-Forwarded-For
+ * according to the app's `trust proxy` setting. Reading the header directly
+ * would let any client pick its own IP (and so its own rate-limit bucket).
+ *
+ * Fails open: if Redis is unavailable, requests are allowed through.
+ */
+export const createRateLimiter = ({
+  prefix,
+  windowSeconds,
+  max,
+  message = 'Too many requests. Please try again later.',
+  skip = () => process.env.NODE_ENV === 'test',
+}: RateLimiterOptions) => {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    if (skip(req)) return next();
 
-    const pipeline = redis.multi();
-    pipeline.zremrangebyscore(key, 0, windowStart);
-    pipeline.zcard(key);
-    pipeline.zadd(key, now, `${now}-${Math.random()}`);
-    pipeline.expire(key, WINDOW_SECONDS);
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const key = `rl:${prefix}:${ip}`;
 
-    const results = await pipeline.exec();
-    if (!results) return next();
+    let count: number;
+    try {
+      count = Number(await redis.eval(INCR_WITH_TTL, 1, key, windowSeconds));
+    } catch (err: any) {
+      logger.warn({ err: err?.message, prefix }, 'Rate limiter unavailable, allowing request');
+      return next();
+    }
 
-    const count = typeof results[1]?.[1] === 'number' ? results[1][1] : 0;
+    res.setHeader('X-RateLimit-Limit', max);
+    res.setHeader('X-RateLimit-Remaining', Math.max(0, max - count));
 
-    res.setHeader('X-RateLimit-Limit', MAX_REQUESTS);
-    res.setHeader('X-RateLimit-Remaining', Math.max(0, MAX_REQUESTS - count));
-
-    if (count >= MAX_REQUESTS) {
-      res.setHeader('Retry-After', WINDOW_SECONDS);
-      return next(new ApiError('Too many requests. Please try again later.', 429));
+    if (count > max) {
+      res.setHeader('Retry-After', windowSeconds);
+      return next(new ApiError(message, 429));
     }
 
     next();
-  } catch {
-    next();
-  }
+  };
 };
+
+/** Applied to every API request. */
+export const rateLimiter = createRateLimiter({
+  prefix: 'global',
+  windowSeconds: 60,
+  max: 100,
+});
+
+/** Stricter limit for credential endpoints (login, register, Google sign-in). */
+export const authRateLimiter = createRateLimiter({
+  prefix: 'auth',
+  windowSeconds: 15 * 60,
+  max: 20,
+  message: 'Too many sign-in attempts. Please wait a few minutes and try again.',
+});

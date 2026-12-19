@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { GoogleLogin, CredentialResponse } from "@react-oauth/google";
 import api from "@/lib/axios";
 import { useAuthStore } from "@/store/authStore";
+import { postAuthRedirect } from "@/lib/invite";
 
 interface GoogleSignInButtonProps {
   onError?: (message: string) => void;
@@ -18,6 +19,11 @@ export default function GoogleSignInButton({
   const router = useRouter();
   const { setUser, setWorkspace, setWorkspaces } = useAuthStore();
   const [isProcessing, setIsProcessing] = useState(false);
+  const clientId = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID;
+
+  if (!clientId) {
+    return null;
+  }
 
   const handleSuccess = async (credentialResponse: CredentialResponse) => {
     if (!credentialResponse.credential) {
@@ -42,13 +48,15 @@ export default function GoogleSignInButton({
 
       if (response.data.workspace) {
         setWorkspace(response.data.workspace);
-        router.push("/dashboard");
-      } else {
-        router.push("/create-workspace");
       }
+      router.push(
+        postAuthRedirect(response.data.workspace ? "/dashboard" : "/create-workspace"),
+      );
     } catch (err: any) {
       const errorMsg =
-        err.response?.data?.message || "Google authentication failed. Please try again.";
+        err.response?.data?.message ||
+        err.response?.data?.error?.message ||
+        "Google authentication failed. Please try again.";
       onError?.(errorMsg);
     } finally {
       setIsProcessing(false);

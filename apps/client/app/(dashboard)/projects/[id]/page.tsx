@@ -20,6 +20,8 @@ import TaskCard from "@/components/board/TaskCard";
 import CreateTaskModal from "@/components/board/CreateTaskModel";
 import TaskDetailModal from "@/components/board/TaskDetailsModel";
 import { cn } from "@/lib/utils";
+import { useAuthStore } from "@/store/authStore";
+import { getTaskPermissions } from "@/lib/permissions";
 
 const COLUMNS: TaskStatus[] = ["TODO", "IN_PROGRESS", "IN_REVIEW", "DONE"];
 
@@ -40,6 +42,11 @@ export default function BoardPage() {
   const { mutate: moveTask } = useMoveTask(projectId);
   const { mutate: deleteTask } = useDeleteTask(projectId);
   const { data: members } = useMembers();
+  const { user, workspace } = useAuthStore();
+
+  // What the current user may do with a task (the API enforces the same rules)
+  const permissionsFor = (task: Task) =>
+    getTaskPermissions(task, user?.id, workspace?.role);
 
   // ── Modal state ──
   const [isCreateOpen, setIsCreateOpen] = useState(false);
@@ -124,7 +131,7 @@ export default function BoardPage() {
     const taskId = active.id as string;
     const newStatus = over.id as TaskStatus;
     const task = tasks?.find((t) => t.id === taskId);
-    if (task && task.status !== newStatus) {
+    if (task && task.status !== newStatus && permissionsFor(task).canChangeStatus) {
       moveTask({ id: taskId, status: newStatus });
     }
   };
@@ -411,6 +418,7 @@ export default function BoardPage() {
               onAddTask={handleAddTask}
               onDeleteTask={(id) => deleteTask(id)}
               onTaskClick={(task) => setSelectedTask(task)}
+              getPermissions={permissionsFor}
             />
           ))}
         </div>
@@ -441,6 +449,8 @@ export default function BoardPage() {
         projectId={projectId}
         isOpen={!!selectedTask}
         onClose={() => setSelectedTask(null)}
+        readOnly={selectedTask ? !permissionsFor(selectedTask).canEdit : false}
+        canChangeStatus={selectedTask ? permissionsFor(selectedTask).canChangeStatus : false}
       />
     </div>
   );
