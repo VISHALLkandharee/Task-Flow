@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { GoogleLogin, CredentialResponse } from "@react-oauth/google";
 import api from "@/lib/axios";
 import { useAuthStore } from "@/store/authStore";
+import { postAuthRedirect } from "@/lib/invite";
 
 interface GoogleSignInButtonProps {
   onError?: (message: string) => void;
@@ -47,10 +48,10 @@ export default function GoogleSignInButton({
 
       if (response.data.workspace) {
         setWorkspace(response.data.workspace);
-        router.push("/dashboard");
-      } else {
-        router.push("/create-workspace");
       }
+      router.push(
+        postAuthRedirect(response.data.workspace ? "/dashboard" : "/create-workspace"),
+      );
     } catch (err: any) {
       const errorMsg =
         err.response?.data?.message ||

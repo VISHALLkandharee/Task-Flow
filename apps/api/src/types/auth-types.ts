@@ -14,6 +14,9 @@ export interface LoginInput {
 export interface JwtPayload {
    userId: string;
    email: string;
+   /** User's tokenVersion when the token was issued. Missing on tokens issued
+    *  before session revocation existed; those are treated as version 0. */
+   tokenVersion?: number;
    iat?: number;
    exp?: number;
 }

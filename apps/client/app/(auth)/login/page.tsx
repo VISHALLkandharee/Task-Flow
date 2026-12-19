@@ -9,6 +9,7 @@ import { z } from "zod";
 import api from "@/lib/axios";
 import { useAuthStore } from "@/store/authStore";
 import GoogleSignInButton from "@/components/auth/GoogleSignInButton";
+import { postAuthRedirect } from "@/lib/invite";
 
 // ─────────────────────────────────────────
 // Validation Schema
@@ -57,11 +58,12 @@ export default function LoginPage() {
       // Check if user has a workspace
       if (response.data.workspace) {
         setWorkspace(response.data.workspace);
-        router.push("/dashboard");
-      } else {
-        // Workspace was deleted — send to create one
-        router.push("/create-workspace");
       }
+      // Back to the invite if they came from one; otherwise dashboard, or
+      // create-workspace if their workspace was deleted
+      router.push(
+        postAuthRedirect(response.data.workspace ? "/dashboard" : "/create-workspace"),
+      );
     } catch (error: any) {
       setServerError(
         error.response?.data?.message || "Invalid email or password",

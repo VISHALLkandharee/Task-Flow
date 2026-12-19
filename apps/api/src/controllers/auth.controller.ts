@@ -3,11 +3,14 @@ import { Request, Response } from "express";
 import { prisma } from "../lib/prisma";
 import ApiError from "../lib/ApiError";
 import bcrypt from "bcryptjs";
-import crypto from "crypto";
-import { generateAccessToken, generateRefreshToken, setTokenCookies, verifyRefreshToken } from "../lib/jwt";
-import { OAuth2Client } from "google-auth-library";
+import { issueSession, isRevoked, clearTokenCookies, verifyRefreshToken } from "../lib/jwt";
+import { generateUniqueSlug } from "../lib/slug";
+import { verifyGoogleIdToken } from "../lib/google";
 
-const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+// A real bcrypt hash (cost 12) of a random throwaway value. Comparing against it
+// when the email is unknown makes "no such user" take as long as "wrong password",
+// so response timing doesn't reveal which emails are registered.
+const DUMMY_PASSWORD_HASH = "$2b$12$O2.jYTSXCOsyeENPpc/jnOULx.eNsKAgE3S4i2GnaC9p8/aFJHPhK";
 
 
 
@@ -24,15 +27,8 @@ export const registerUser = asyncHandler(async (req: Request, res: Response) => 
   // 3. Hash password
   const hashedPassword = await bcrypt.hash(password, 12);
 
-  // 4. Generate workspace slug
-  const slug = workspaceName
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '-')
-    .replace(/-+/g, '-')
-    .trim();
-
-  const existingSlug = await prisma.workspace.findUnique({ where: { slug } });
-  const finalSlug = existingSlug ? `${slug}-${Date.now()}` : slug;
+  // 4. Generate a unique workspace slug
+  const finalSlug = await generateUniqueSlug(workspaceName);
 
   // 5. Create user + workspace + member in one transaction
   const { user, workspace } = await prisma.$transaction(async (tx) => {
@@ -60,18 +56,8 @@ export const registerUser = asyncHandler(async (req: Request, res: Response) => 
     return { user, workspace };
   });
 
-  // 6. Generate tokens
-  const accessToken = generateAccessToken({
-    userId: user.id,
-    email: user.email,
-  });
-  const refreshToken = generateRefreshToken({
-    userId: user.id,
-    email: user.email,
-  });
-
-  // 7. Set cookies
-  setTokenCookies(res, accessToken, refreshToken);
+  // 6. Issue tokens and set cookies
+  issueSession(res, user);
 
   // 8. Return response (never return password)
   res.status(201).json({
@@ -104,25 +90,13 @@ export const loginUser = asyncHandler(async (req:Request, res:Response) => {
     },
   })
 
-  if(!user) throw new ApiError("Incorrect email or password", 404)
+  // Same status, message and (roughly) timing for an unknown email, a wrong
+  // password, and a Google-only account that has no password
+  const isPasswordValid = await bcrypt.compare(password, user?.password ?? DUMMY_PASSWORD_HASH)
 
-    const isPasswordValid = await bcrypt.compare(password, user.password)
+  if (!user || !user.password || !isPasswordValid) throw new ApiError("Incorrect email or password", 401)
 
-    if(!isPasswordValid) throw new ApiError("Incorrect email or password", 401 )
-
-      const accessToken = generateAccessToken({
-        userId : user.id,
-        email: user.email
-      })
-
-      const refreshToken = generateRefreshToken({
-        userId: user.id,
-        email: user.email
-      })
-
-
-      //set cookie
-      setTokenCookies(res, accessToken, refreshToken)
+  issueSession(res, user)
 
 
       //return response
@@ -144,9 +118,19 @@ export const loginUser = asyncHandler(async (req:Request, res:Response) => {
 
 
 export const logout = asyncHandler(async (req: Request, res: Response) => {
-  res.clearCookie('access_token');
-  res.clearCookie('refresh_token');
+  clearTokenCookies(res);
   res.json({ message: 'Logged out successfully' });
+});
+
+// Sign out of every device: bumping tokenVersion makes every refresh token
+// issued so far invalid. Access tokens already out expire within 15 minutes.
+export const logoutAll = asyncHandler(async (req: Request, res: Response) => {
+  await prisma.user.update({
+    where: { id: req.user!.userId },
+    data: { tokenVersion: { increment: 1 } },
+  });
+  clearTokenCookies(res);
+  res.json({ message: 'Signed out of all devices' });
 });
 
 
@@ -161,8 +145,14 @@ export const refreshToken = asyncHandler(
       throw new ApiError('No refresh token', 401);
     }
 
-    // Verify refresh token
-    const payload = verifyRefreshToken(token);
+    // Verify refresh token; an invalid or expired one is a 401, not a 500
+    let payload;
+    try {
+      payload = verifyRefreshToken(token);
+    } catch {
+      clearTokenCookies(res);
+      throw new ApiError('Session expired. Please log in again.', 401);
+    }
 
     // Check user still exists
     const user = await prisma.user.findUnique({
@@ -170,20 +160,19 @@ export const refreshToken = asyncHandler(
     });
 
     if (!user) {
+      clearTokenCookies(res);
       throw new ApiError('User no longer exists', 401);
     }
 
-    // Issue new tokens
-    const newAccessToken = generateAccessToken({
-      userId: user.id,
-      email: user.email,
-    });
-    const newRefreshToken = generateRefreshToken({
-      userId: user.id,
-      email: user.email,
-    });
+    // Sessions revoked since this token was issued (password change or
+    // "sign out of all devices")
+    if (isRevoked(payload, user.tokenVersion)) {
+      clearTokenCookies(res);
+      throw new ApiError('Session expired. Please log in again.', 401);
+    }
 
-    setTokenCookies(res, newAccessToken, newRefreshToken);
+    // Issue new tokens
+    issueSession(res, user);
 
     res.json({ message: 'Tokens refreshed' });
   }
@@ -204,6 +193,7 @@ export const getMe = asyncHandler(async(req:Request, res:Response) => {
       email: true,
       avatarUrl: true,
       createdAt: true,
+      password: true,
       members: {
         include: { workspace: true },
         orderBy: { joinedAt: 'asc' },
@@ -213,9 +203,13 @@ export const getMe = asyncHandler(async(req:Request, res:Response) => {
 
   if(!user) throw new ApiError("User not found!", 404)
 
+  // Never send the hash; the client only needs to know whether one exists
+  // (Google-only accounts have none and can set one in settings)
+  const { password, ...profile } = user
+
   res.status(200).json({
     message:"User fetched successfully!",
-    user
+    user: { ...profile, hasPassword: Boolean(password) }
   })
   
 })
@@ -229,28 +223,12 @@ export const googleAuth = asyncHandler(async (req: Request, res: Response) => {
     throw new ApiError("Google ID token is required", 400);
   }
 
-  if (!process.env.GOOGLE_CLIENT_ID) {
-    throw new ApiError("Google authentication is not configured on the server", 500);
-  }
+  // Valid token for this app with a Google-verified email (accounts are matched by email)
+  const google = await verifyGoogleIdToken(token);
 
-  let payload;
-  try {
-    const ticket = await googleClient.verifyIdToken({
-      idToken: token,
-      audience: process.env.GOOGLE_CLIENT_ID,
-    });
-    payload = ticket.getPayload();
-  } catch (error: any) {
-    throw new ApiError("Invalid or expired Google token", 401);
-  }
-
-  if (!payload || !payload.email) {
-    throw new ApiError("Unable to extract Google user information", 400);
-  }
-
-  const email = payload.email.toLowerCase();
-  const name = payload.name || email.split("@")[0];
-  const avatarUrl = payload.picture || null;
+  const email = google.email;
+  const name = google.name || email.split("@")[0];
+  const avatarUrl = google.picture || null;
 
   // 1. Check if user already exists
   let user = await prisma.user.findUnique({
@@ -278,26 +256,24 @@ export const googleAuth = asyncHandler(async (req: Request, res: Response) => {
       });
     }
   } else {
-    // 2. New user -> generate secure random password hash and create user + default workspace
-    const randomPassword = crypto.randomBytes(32).toString("hex");
-    const hashedPassword = await bcrypt.hash(randomPassword, 12);
-
-    const baseSlug = name.toLowerCase().replace(/[^a-z0-9]/g, "-").replace(/-+/g, "-").trim() || "workspace";
-    const slug = `${baseSlug}-${Date.now()}`;
+    // 2. New user -> create user (no password: they can set one later in
+    //    settings) + default workspace
+    const workspaceName = `${name}'s Workspace`;
+    const slug = await generateUniqueSlug(workspaceName);
 
     const created = await prisma.$transaction(async (tx) => {
       const newUser = await tx.user.create({
         data: {
           name,
           email,
-          password: hashedPassword,
+          password: null,
           avatarUrl,
         },
       });
 
       const newWorkspace = await tx.workspace.create({
         data: {
-          name: `${name}'s Workspace`,
+          name: workspaceName,
           slug,
           members: {
             create: {
@@ -326,17 +302,7 @@ export const googleAuth = asyncHandler(async (req: Request, res: Response) => {
     throw new ApiError("Failed to process Google authentication", 500);
   }
 
-  const accessToken = generateAccessToken({
-    userId: user.id,
-    email: user.email,
-  });
-
-  const refreshToken = generateRefreshToken({
-    userId: user.id,
-    email: user.email,
-  });
-
-  setTokenCookies(res, accessToken, refreshToken);
+  issueSession(res, user);
 
   res.status(200).json({
     message: "Google authentication successful",

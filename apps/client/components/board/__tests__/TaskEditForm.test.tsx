@@ -195,6 +195,9 @@ describe('TaskEditForm', () => {
           id: 'task-123',
           data: expect.objectContaining({
             title: 'Fix the login bug Updated',
+            // Empty due date / assignee are sent as null so the API clears them
+            dueDate: null,
+            assigneeId: null,
           }),
         });
       });

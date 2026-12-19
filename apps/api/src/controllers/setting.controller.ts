@@ -6,6 +6,9 @@ import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { stripe } from '../lib/stripe';
 import { logger } from '../lib/logger';
+import { generateUniqueSlug } from '../lib/slug';
+import { issueSession } from '../lib/jwt';
+import { verifyGoogleIdToken } from '../lib/google';
 
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Validation Schemas
@@ -15,8 +18,12 @@ const UpdateProfileSchema = z.object({
   email: z.string().email('Invalid email address').toLowerCase(),
 });
 
+// Proof of identity is either the current password or a fresh Google sign-in
+// (googleCredential: a Google ID token). Google-only accounts have no password,
+// and older ones have a random one nobody knows, so they use Google.
 const ChangePasswordSchema = z.object({
-  currentPassword: z.string().min(1, 'Current password is required'),
+  currentPassword: z.string().optional(),
+  googleCredential: z.string().optional(),
   newPassword: z.string()
     .min(8, 'Password must be at least 8 characters')
     .regex(/[A-Z]/, 'Must contain at least one uppercase letter')
@@ -96,7 +103,7 @@ export const changePassword = asyncHandler(
       throw new ApiError(result.error.issues[0].message, 400);
     }
 
-    const { currentPassword, newPassword } = result.data;
+    const { currentPassword, googleCredential, newPassword } = result.data;
 
     // Get user with password
     const user = await prisma.user.findUnique({
@@ -104,23 +111,42 @@ export const changePassword = asyncHandler(
     });
     if (!user) throw new ApiError('User not found', 404);
 
-    // If user has an existing password set, verify currentPassword
-    if (user.password && user.password.trim().length > 0) {
+    // Re-authenticate before changing credentials, so a stolen session alone
+    // can't set or change the password
+    if (googleCredential) {
+      const google = await verifyGoogleIdToken(googleCredential);
+      if (google.email !== user.email.toLowerCase()) {
+        throw new ApiError('That Google account does not match your account email', 400);
+      }
+    } else if (user.password) {
+      if (!currentPassword) {
+        throw new ApiError('Current password is required', 400);
+      }
       const isValid = await bcrypt.compare(currentPassword, user.password);
       if (!isValid) {
         throw new ApiError('Current password is incorrect', 400);
       }
+    } else {
+      throw new ApiError('Confirm with Google to set a password for this account', 400);
     }
 
     // Hash new password
     const hashed = await bcrypt.hash(newPassword, 12);
 
-    await prisma.user.update({
+    // Bumping tokenVersion signs out every other device; this one gets a
+    // fresh session below so the user stays logged in here.
+    const updated = await prisma.user.update({
       where: { id: userId },
-      data: { password: hashed },
+      data: { password: hashed, tokenVersion: { increment: 1 } },
+      select: { id: true, email: true, tokenVersion: true },
     });
+    issueSession(res, updated);
 
-    res.json({ message: 'Password changed successfully' });
+    res.json({
+      message: user.password
+        ? 'Password changed. Other devices have been signed out.'
+        : 'Password set. You can now also log in with your email and password.',
+    });
   }
 );
 
@@ -151,12 +177,8 @@ export const updateWorkspace = asyncHandler(
       throw new ApiError('Only owners can update workspace settings', 403);
     }
 
-    // Generate new slug
-    const slug = name
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, '-')
-      .replace(/-+/g, '-')
-      .trim();
+    // New slug, unique across workspaces (keeping our own current slug is fine)
+    const slug = await generateUniqueSlug(name, workspaceId);
 
     const workspace = await prisma.workspace.update({
       where: { id: workspaceId },

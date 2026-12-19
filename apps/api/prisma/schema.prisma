@@ -3,8 +3,8 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
   directUrl = env("DIRECT_URL")
 }
 
@@ -12,13 +12,17 @@ datasource db {
 // USER
 // ─────────────────────────────────────────
 model User {
-  id        String   @id @default(cuid())
-  email     String   @unique
-  name      String
-  password  String
-  avatarUrl String?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  /// Null for accounts created with Google sign-in that never set a password.
+  password     String?
+  avatarUrl    String?
+  /// Embedded in issued JWTs; incrementing it invalidates every existing
+  /// refresh token for this user (e.g. on password change).
+  tokenVersion Int      @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
 
   // Relations
   members       Member[]
@@ -121,7 +125,8 @@ model Task {
   creator   User      @relation("CreatedTasks", fields: [creatorId], references: [id])
   comments  Comment[]
 
-  @@index([projectId])
+  // Board queries: tasks of a project (not deleted), per column, in order
+  @@index([projectId, deletedAt, status, position])
   @@index([assigneeId])
   @@index([status])
   @@index([dueDate])
@@ -147,7 +152,6 @@ model Invite {
   invitedById String
   invitedBy   User   @relation("InvitesSent", fields: [invitedById], references: [id])
 
-  @@index([token])
   @@index([workspaceId])
   @@map("invites")
 }
@@ -166,8 +170,9 @@ model Notification {
   userId String
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([userId])
-  @@index([read])
+  // Latest notifications for a user, and the unread count
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([userId, read])
   @@map("notifications")
 }
 

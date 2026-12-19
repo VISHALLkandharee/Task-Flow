@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { X, CheckSquare, Trash2, Loader2 } from "lucide-react";
 import { Task, TaskStatus } from "@/lib/api/tasks";
 import { useDeleteTask, useUpdateTask } from "@/hooks/useTasks";
@@ -13,6 +13,8 @@ interface Props {
   isOpen: boolean;
   onClose: () => void;
   readOnly?: boolean;
+  /** In read-only mode, whether the status can still be changed (assignee). */
+  canChangeStatus?: boolean;
 }
 
 export default function TaskDetailModal({
@@ -21,11 +23,18 @@ export default function TaskDetailModal({
   isOpen,
   onClose,
   readOnly = false,
+  canChangeStatus = true,
 }: Props) {
   const [isDeleting, setIsDeleting] = useState(false);
   const [readOnlyStatus, setReadOnlyStatus] = useState<TaskStatus>(
     task?.status || "TODO",
   );
+
+  // The modal stays mounted while different tasks are opened in it, so keep the
+  // status picker in sync with whichever task is currently shown.
+  useEffect(() => {
+    if (task) setReadOnlyStatus(task.status);
+  }, [task]);
 
   const { mutate: deleteTask } = useDeleteTask(projectId);
   const { mutate: updateTask } = useUpdateTask(projectId);
@@ -120,6 +129,7 @@ export default function TaskDetailModal({
             isOverdue={isOverdue}
             readOnlyStatus={readOnlyStatus}
             onStatusChange={handleReadOnlyStatusChange}
+            canChangeStatus={canChangeStatus}
           />
         ) : (
           <TaskEditForm

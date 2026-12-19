@@ -5,90 +5,135 @@ import { asyncHandler } from '../lib/asyncHandler';
 import { notify } from '../lib/notify';
 import { sendTaskAssignedEmail } from '../jobs/emailQueue';
 import { logger } from '../lib/logger';
+import {
+  requireProjectAccess,
+  requireTaskAccess,
+  requireAssignableUser,
+} from '../lib/access';
+import { getTaskPermissions } from '../lib/taskPermissions';
 import { z } from 'zod';
 
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─────────────────────────────────────────
 // Validation Schemas
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─────────────────────────────────────────
+const TaskStatusSchema = z.enum(['TODO', 'IN_PROGRESS', 'IN_REVIEW', 'DONE']);
+const PrioritySchema = z.enum(['LOW', 'MEDIUM', 'HIGH', 'URGENT']);
+
+const DateString = z
+  .string()
+  .refine((value) => !Number.isNaN(Date.parse(value)), 'Invalid due date');
+
+// The create form sends "" for an empty field; treat it as "not set".
 const CreateTaskSchema = z.object({
-  title: z.string().min(1, 'Title is required').max(100),
+  title: z.string().trim().min(1, 'Title is required').max(100),
   description: z.string().max(500).optional(),
-  status: z.enum(['TODO', 'IN_PROGRESS', 'IN_REVIEW', 'DONE']).optional(),
-  priority: z.enum(['LOW', 'MEDIUM', 'HIGH', 'URGENT']).optional(),
-  dueDate: z.string().optional(),
-  assigneeId: z.string().optional(),
+  status: TaskStatusSchema.optional(),
+  priority: PrioritySchema.optional(),
+  dueDate: z.union([DateString, z.literal('')]).optional(),
+  assigneeId: z.union([z.string().min(1), z.literal('')]).optional(),
   projectId: z.string().min(1, 'projectId is required'),
 });
 
+// On update: undefined = leave unchanged; null or "" = clear the field.
 const UpdateTaskSchema = z.object({
-  title: z.string().min(1).max(100).optional(),
-  description: z.string().max(500).optional(),
-  status: z.enum(['TODO', 'IN_PROGRESS', 'IN_REVIEW', 'DONE']).optional(),
-  priority: z.enum(['LOW', 'MEDIUM', 'HIGH', 'URGENT']).optional(),
-  dueDate: z.string().optional(),
-  assigneeId: z.string().optional(),
+  title: z.string().trim().min(1).max(100).optional(),
+  description: z.string().max(500).nullable().optional(),
+  status: TaskStatusSchema.optional(),
+  priority: PrioritySchema.optional(),
+  dueDate: z.union([DateString, z.literal(''), z.null()]).optional(),
+  assigneeId: z.union([z.string().min(1), z.literal(''), z.null()]).optional(),
   position: z.number().optional(),
 });
 
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-// Helper â€” verify user can access project
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-export async function verifyProjectAccess(userId: string, projectId: string) {
-  const project = await prisma.project.findUnique({
-    where: { id: projectId, deletedAt: null },
-    include: { workspace: true },
-  });
+const MoveTaskSchema = z.object({
+  status: TaskStatusSchema,
+  position: z.number().optional(),
+});
 
-  if (!project) throw new ApiError('Project not found', 404);
+/** Fields an assignee (without edit rights) may change. */
+const STATUS_FIELDS = new Set(['status', 'position']);
 
-  const member = await prisma.member.findUnique({
-    where: {
-      userId_workspaceId: {
-        userId,
-        workspaceId: project.workspaceId,
-      },
-    },
-  });
+const taskInclude = {
+  assignee: {
+    select: { id: true, name: true, email: true, avatarUrl: true },
+  },
+  creator: {
+    select: { id: true, name: true },
+  },
+} as const;
 
-  if (!member) throw new ApiError('Access denied', 403);
+const parseOrThrow = <T>(schema: z.ZodType<T>, body: unknown): T => {
+  const result = schema.safeParse(body);
+  if (!result.success) {
+    throw new ApiError(result.error.issues[0].message, 400);
+  }
+  return result.data;
+};
 
-  return { project, member };
+/** Notifies the assignee in-app and by email. Never throws. */
+async function notifyAssignment(params: {
+  assignerId: string;
+  task: {
+    title: string;
+    projectId: string;
+    assignee: { id: string; name: string; email: string } | null;
+  };
+  projectName: string;
+  workspaceName: string;
+}) {
+  const { assignerId, task, projectName, workspaceName } = params;
+  if (!task.assignee) return;
+
+  try {
+    const assigner = await prisma.user.findUnique({
+      where: { id: assignerId },
+      select: { name: true },
+    });
+    const assignerName = assigner?.name || 'Someone';
+
+    await notify({
+      userId: task.assignee.id,
+      message: `${assignerName} assigned you "${task.title}"`,
+      link: `/projects/${task.projectId}`,
+    });
+
+    await sendTaskAssignedEmail({
+      to: task.assignee.email,
+      assigneeName: task.assignee.name,
+      assignerName,
+      taskTitle: task.title,
+      projectName,
+      workspaceName,
+      taskUrl: `/projects/${task.projectId}`,
+    });
+  } catch (err: any) {
+    logger.error({ err: err?.message, projectId: task.projectId }, 'Failed to send assignment notification');
+  }
 }
 
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// Kept for any external imports of the old helper name.
+export const verifyProjectAccess = requireProjectAccess;
+
+// ─────────────────────────────────────────
 // GET /tasks?projectId=xxx
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─────────────────────────────────────────
 export const getTasks = asyncHandler(
   async (req: Request, res: Response) => {
     const userId = req.user!.userId;
-    const projectId = req.query.projectId as string;
+    const projectId = req.query.projectId;
 
-    if (!projectId) throw new ApiError('projectId is required', 400);
+    if (!projectId || typeof projectId !== 'string') {
+      throw new ApiError('projectId is required', 400);
+    }
 
-    // Verify access
-    await verifyProjectAccess(userId, projectId);
+    await requireProjectAccess(userId, projectId);
 
     const tasks = await prisma.task.findMany({
       where: {
         projectId,
         deletedAt: null,
       },
-      include: {
-        assignee: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            avatarUrl: true,
-          },
-        },
-        creator: {
-          select: {
-            id: true,
-            name: true,
-          },
-        },
-      },
+      include: taskInclude,
       orderBy: { position: 'asc' },
     });
 
@@ -96,33 +141,26 @@ export const getTasks = asyncHandler(
   }
 );
 
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─────────────────────────────────────────
 // POST /tasks
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// Any workspace member can create a task.
+// ─────────────────────────────────────────
 export const createTask = asyncHandler(
   async (req: Request, res: Response) => {
     const userId = req.user!.userId;
+    const data = parseOrThrow(CreateTaskSchema, req.body);
 
-    // Validate
-    const result = CreateTaskSchema.safeParse(req.body);
-    if (!result.success) {
-      throw new ApiError(result.error.issues[0].message, 400);
+    const { projectId, title, description, status, priority } = data;
+    const dueDate = data.dueDate ? new Date(data.dueDate) : undefined;
+    const assigneeId = data.assigneeId || undefined;
+
+    const { project } = await requireProjectAccess(userId, projectId);
+
+    if (assigneeId) {
+      await requireAssignableUser(assigneeId, project.workspaceId);
     }
 
-    const {
-      projectId,
-      title,
-      description,
-      status,
-      priority,
-      dueDate,
-      assigneeId,
-    } = result.data;
-
-    // Verify access
-    const { project } = await verifyProjectAccess(userId, projectId);
-
-    // Get highest position in the column
+    // Place the new task at the bottom of its column
     const lastTask = await prisma.task.findFirst({
       where: {
         projectId,
@@ -141,51 +179,23 @@ export const createTask = asyncHandler(
         status: status || 'TODO',
         priority: priority || 'MEDIUM',
         position,
-        dueDate: dueDate ? new Date(dueDate) : undefined,
+        dueDate,
         projectId,
         creatorId: userId,
         assigneeId,
       },
-      include: {
-        assignee: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            avatarUrl: true,
-          },
-        },
-        creator: {
-          select: { id: true, name: true },
-        },
-      },
+      include: taskInclude,
     });
 
-    logger.info({ taskId: task.id, projectId, title }, 'Task created successfully');
+    logger.info({ taskId: task.id, projectId }, 'Task created successfully');
 
     if (task.assigneeId && task.assigneeId !== userId) {
-      const creator = await prisma.user.findUnique({
-        where: { id: userId },
-        select: { name: true },
+      await notifyAssignment({
+        assignerId: userId,
+        task,
+        projectName: project.name,
+        workspaceName: project.workspace.name,
       });
-
-      await notify({
-        userId: task.assigneeId,
-        message: `${creator?.name || 'Someone'} assigned you "${task.title}"`,
-        link: `/projects/${task.projectId}`,
-      });
-
-      if (task.assignee?.email && task.assignee?.name) {
-        await sendTaskAssignedEmail({
-          to: task.assignee.email,
-          assigneeName: task.assignee.name,
-          assignerName: creator?.name || 'Someone',
-          taskTitle: task.title,
-          projectName: project.name,
-          workspaceName: project.workspace.name,
-          taskUrl: `/projects/${task.projectId}`,
-        });
-      }
     }
 
     res.status(201).json({
@@ -195,105 +205,92 @@ export const createTask = asyncHandler(
   }
 );
 
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─────────────────────────────────────────
 // PATCH /tasks/:id
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// Creator / OWNER / ADMIN: any field.
+// Assignee: status (and position) only.
+// ─────────────────────────────────────────
 export const updateTask = asyncHandler(
   async (req: Request, res: Response) => {
     const userId = req.user!.userId;
     const id = req.params.id as string;
 
-    const task = await prisma.task.findUnique({
-      where: { id, deletedAt: null },
-    });
-    if (!task) throw new ApiError('Task not found', 404);
+    const { task, project, member } = await requireTaskAccess(userId, id);
+    const data = parseOrThrow(UpdateTaskSchema, req.body);
 
-    // Verify access
-    const { project } = await verifyProjectAccess(userId, task.projectId);
+    const changedFields = Object.entries(data)
+      .filter(([, value]) => value !== undefined)
+      .map(([key]) => key);
 
-    // Validate
-    const result = UpdateTaskSchema.safeParse(req.body);
-    if (!result.success) {
-      throw new ApiError(result.error.issues[0].message, 400);
+    const permissions = getTaskPermissions(task, userId, member.role);
+    if (!permissions.canEdit) {
+      if (!permissions.canChangeStatus) {
+        throw new ApiError('You do not have permission to change this task', 403);
+      }
+      if (!changedFields.every((field) => STATUS_FIELDS.has(field))) {
+        throw new ApiError(
+          'Only the task creator or a workspace admin can edit task details. Assignees can update the status.',
+          403
+        );
+      }
+    }
+
+    // Normalize "clear" values: "" and null both mean "remove"
+    const dueDate =
+      data.dueDate === undefined ? undefined : data.dueDate ? new Date(data.dueDate) : null;
+    const assigneeId =
+      data.assigneeId === undefined ? undefined : data.assigneeId || null;
+    const description =
+      data.description === undefined ? undefined : data.description || null;
+
+    if (assigneeId) {
+      await requireAssignableUser(assigneeId, project.workspaceId);
     }
 
     const updated = await prisma.task.update({
       where: { id },
       data: {
-        ...result.data,
-        dueDate: result.data.dueDate
-          ? new Date(result.data.dueDate)
-          : undefined,
+        title: data.title,
+        description,
+        status: data.status,
+        priority: data.priority,
+        position: data.position,
+        dueDate,
+        assigneeId,
       },
-      include: {
-        assignee: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            avatarUrl: true,
-          },
-        },
-        creator: {
-          select: { id: true, name: true },
-        },
-      },
+      include: taskInclude,
     });
 
-    logger.info({ taskId: id, updates: Object.keys(result.data) }, 'Task updated successfully');
+    logger.info({ taskId: id, updates: changedFields }, 'Task updated successfully');
 
-    if (
-      result.data.assigneeId &&
-      result.data.assigneeId !== task.assigneeId &&
-      result.data.assigneeId !== userId
-    ) {
-      const updater = await prisma.user.findUnique({
-        where: { id: userId },
-        select: { name: true },
+    if (assigneeId && assigneeId !== task.assigneeId && assigneeId !== userId) {
+      await notifyAssignment({
+        assignerId: userId,
+        task: updated,
+        projectName: project.name,
+        workspaceName: project.workspace.name,
       });
-
-      await notify({
-        userId: result.data.assigneeId,
-        message: `${updater?.name || 'Someone'} assigned you "${updated.title}"`,
-        link: `/projects/${updated.projectId}`,
-      });
-
-      if (updated.assignee?.email && updated.assignee?.name) {
-        await sendTaskAssignedEmail({
-          to: updated.assignee.email,
-          assigneeName: updated.assignee.name,
-          assignerName: updater?.name || 'Someone',
-          taskTitle: updated.title,
-          projectName: project.name,
-          workspaceName: project.workspace.name,
-          taskUrl: `/projects/${updated.projectId}`,
-        });
-      }
     }
 
     res.json({ message: 'Task updated', task: updated });
   }
 );
 
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─────────────────────────────────────────
 // PATCH /tasks/:id/move
 // Move task to new column + reorder
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─────────────────────────────────────────
 export const moveTask = asyncHandler(
   async (req: Request, res: Response) => {
     const userId = req.user!.userId;
     const id = req.params.id as string;
 
-    const { status, position } = req.body;
+    const { status, position } = parseOrThrow(MoveTaskSchema, req.body);
+    const { task, member } = await requireTaskAccess(userId, id);
 
-    if (!status) throw new ApiError('status is required', 400);
-
-    const task = await prisma.task.findUnique({
-      where: { id, deletedAt: null },
-    });
-    if (!task) throw new ApiError('Task not found', 404);
-
-    await verifyProjectAccess(userId, task.projectId);
+    if (!getTaskPermissions(task, userId, member.role).canChangeStatus) {
+      throw new ApiError('Only the task creator, its assignee or a workspace admin can move this task', 403);
+    }
 
     const updated = await prisma.task.update({
       where: { id },
@@ -308,22 +305,21 @@ export const moveTask = asyncHandler(
   }
 );
 
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─────────────────────────────────────────
 // DELETE /tasks/:id (soft delete)
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// Creator / OWNER / ADMIN only.
+// ─────────────────────────────────────────
 export const deleteTask = asyncHandler(
   async (req: Request, res: Response) => {
     const userId = req.user!.userId;
     const id = req.params.id as string;
 
-    const task = await prisma.task.findUnique({
-      where: { id, deletedAt: null },
-    });
-    if (!task) throw new ApiError('Task not found', 404);
+    const { task, member } = await requireTaskAccess(userId, id);
 
-    await verifyProjectAccess(userId, task.projectId);
+    if (!getTaskPermissions(task, userId, member.role).canDelete) {
+      throw new ApiError('Only the task creator or a workspace admin can delete this task', 403);
+    }
 
-    // Soft delete
     await prisma.task.update({
       where: { id },
       data: { deletedAt: new Date() },
@@ -334,21 +330,26 @@ export const deleteTask = asyncHandler(
   }
 );
 
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─────────────────────────────────────────
 // GET /tasks/my-tasks
-// Get all tasks assigned to current user
-// across all projects and workspaces
-// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// All tasks assigned to the current user, limited to live projects in
+// workspaces the user still belongs to.
+// ─────────────────────────────────────────
 export const getMyTasks = asyncHandler(
   async (req: Request, res: Response) => {
     const userId = req.user!.userId;
-    const workspaceId = req.query.workspaceId as string | undefined;
+    const workspaceId =
+      typeof req.query.workspaceId === 'string' ? req.query.workspaceId : undefined;
 
     const tasks = await prisma.task.findMany({
       where: {
         assigneeId: userId,
         deletedAt: null,
-        ...(workspaceId ? { project: { workspaceId } } : {}),
+        project: {
+          deletedAt: null,
+          ...(workspaceId ? { workspaceId } : {}),
+          workspace: { members: { some: { userId } } },
+        },
       },
       include: {
         project: {

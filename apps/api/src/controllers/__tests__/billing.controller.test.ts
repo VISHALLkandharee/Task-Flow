@@ -3,6 +3,7 @@ import app from '../../app';
 import { prisma } from '../../lib/prisma';
 import { stripe } from '../../lib/stripe';
 import { generateAccessToken } from '../../lib/jwt';
+import { getInvoiceSubscriptionId } from '../billing.controller';
 
 process.env.JWT_SECRET = 'test-jwt-secret-key-12345';
 process.env.STRIPE_PRICE_ID = 'price_test_123';
@@ -251,6 +252,64 @@ describe('Billing Controller & Stripe Webhooks', () => {
           stripeSubscriptionId: null,
         },
       });
+    });
+
+    it('handles invoice.payment_failed with the current Stripe invoice shape (parent.subscription_details)', async () => {
+      const mockEvent = {
+        id: 'evt_invoice_failed_1',
+        type: 'invoice.payment_failed',
+        data: {
+          object: {
+            id: 'in_1',
+            parent: {
+              type: 'subscription_details',
+              subscription_details: { subscription: 'sub_stripe_abc' },
+            },
+          },
+        },
+      };
+
+      (stripe.webhooks.constructEvent as jest.Mock).mockReturnValue(mockEvent);
+      (prisma.processedWebhook.findUnique as jest.Mock).mockResolvedValue(null);
+      (prisma.workspace.findFirst as jest.Mock).mockResolvedValue({ id: 'ws_1' });
+      (prisma.workspace.updateMany as jest.Mock).mockResolvedValue({ count: 1 });
+      (prisma.processedWebhook.create as jest.Mock).mockResolvedValue({ id: 'evt_invoice_failed_1' });
+
+      const res = await request(app)
+        .post('/api/v1/billing/webhook')
+        .set('stripe-signature', 'valid_sig_test')
+        .send(JSON.stringify(mockEvent));
+
+      expect(res.status).toBe(200);
+      expect(prisma.workspace.findFirst).toHaveBeenCalledWith({
+        where: { stripeSubscriptionId: 'sub_stripe_abc' },
+      });
+      expect(prisma.workspace.updateMany).toHaveBeenCalledWith({
+        where: { id: 'ws_1' },
+        data: { plan: 'FREE' },
+      });
+    });
+  });
+
+  describe('getInvoiceSubscriptionId', () => {
+    it('reads the subscription from parent.subscription_details (API 2025-03-31 and later)', () => {
+      expect(
+        getInvoiceSubscriptionId({ parent: { subscription_details: { subscription: 'sub_new' } } })
+      ).toBe('sub_new');
+    });
+
+    it('falls back to the legacy top-level field', () => {
+      expect(getInvoiceSubscriptionId({ subscription: 'sub_old' })).toBe('sub_old');
+    });
+
+    it('accepts an expanded subscription object', () => {
+      expect(
+        getInvoiceSubscriptionId({ parent: { subscription_details: { subscription: { id: 'sub_obj' } } } })
+      ).toBe('sub_obj');
+    });
+
+    it('returns null for an invoice with no subscription', () => {
+      expect(getInvoiceSubscriptionId({ parent: null })).toBeNull();
     });
   });
 });

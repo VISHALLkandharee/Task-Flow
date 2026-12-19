@@ -2,6 +2,7 @@
 import { prisma } from '../lib/prisma';
 import ApiError from '../lib/ApiError';
 import { asyncHandler } from '../lib/asyncHandler';
+import { generateUniqueSlug } from '../lib/slug';
 import { z } from 'zod';
 
 const CreateWorkspaceSchema = z.object({
@@ -19,17 +20,7 @@ export const createWorkspace = asyncHandler(
 
     const { name } = result.data;
 
-    // Generate slug
-    const slug = name
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, '-')
-      .replace(/-+/g, '-')
-      .trim();
-
-    const existingSlug = await prisma.workspace.findUnique({
-      where: { slug },
-    });
-    const finalSlug = existingSlug ? `${slug}-${Date.now()}` : slug;
+    const finalSlug = await generateUniqueSlug(name);
 
     // Create workspace + make user the owner
     const workspace = await prisma.workspace.create({

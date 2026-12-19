@@ -2,6 +2,7 @@
 import { prisma } from '../lib/prisma';
 import ApiError from '../lib/ApiError';
 import { asyncHandler } from '../lib/asyncHandler';
+import { FREE_PROJECT_LIMIT } from '../lib/plans';
 import { z } from 'zod';
 
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -101,7 +102,9 @@ export const createProject = asyncHandler(
     const userId = req.user!.userId;
     const { workspaceId } = req.body;
 
-    if (!workspaceId) throw new ApiError('workspaceId is required', 400);
+    if (!workspaceId || typeof workspaceId !== 'string') {
+      throw new ApiError('workspaceId is required', 400);
+    }
 
     // Validate input
     const result = CreateProjectSchema.safeParse(req.body);
@@ -112,35 +115,35 @@ export const createProject = asyncHandler(
     // Verify user is member
     await verifyMember(userId, workspaceId);
 
-    // Check free plan limit (max 3 projects)
-    const workspace = await prisma.workspace.findUnique({
-      where: { id: workspaceId },
-      include: {
-        _count: {
-          select: {
-            projects: { where: { deletedAt: null } },
-          },
+    // Check the free-plan limit and create in one transaction, holding a lock on
+    // the workspace row so concurrent requests can't both pass the check.
+    const project = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "workspaces" WHERE id = ${workspaceId} FOR UPDATE`;
+
+      const workspace = await tx.workspace.findUnique({
+        where: { id: workspaceId },
+        select: {
+          plan: true,
+          _count: { select: { projects: { where: { deletedAt: null } } } },
         },
-      },
-    });
+      });
+      if (!workspace) throw new ApiError('Workspace not found', 404);
 
-    if (
-      workspace?.plan === 'FREE' &&
-      workspace._count.projects >= 3
-    ) {
-      throw new ApiError(
-        'Free plan is limited to 3 projects. Upgrade to Pro.',
-        403
-      );
-    }
+      if (workspace.plan === 'FREE' && workspace._count.projects >= FREE_PROJECT_LIMIT) {
+        throw new ApiError(
+          `Free plan is limited to ${FREE_PROJECT_LIMIT} projects. Upgrade to Pro.`,
+          403
+        );
+      }
 
-    const project = await prisma.project.create({
-      data: {
-        name: result.data.name,
-        description: result.data.description,
-        color: result.data.color || '#6366f1',
-        workspaceId,
-      },
+      return tx.project.create({
+        data: {
+          name: result.data.name,
+          description: result.data.description,
+          color: result.data.color || '#6366f1',
+          workspaceId,
+        },
+      });
     });
 
     res.status(201).json({
